@@ -387,6 +387,23 @@ def _publish_pid(directory, pid):
         temporary.unlink(missing_ok=True)
 
 
+def _lantern_daemon(command):
+    """Find Lantern's companion daemon when launching the desktop client."""
+    try:
+        executable = Path(command[0]).resolve(strict=True)
+    except (OSError, IndexError):
+        return None
+    if executable.name != "lantern":
+        return None
+    try:
+        daemon = executable.with_name("lanternd").resolve(strict=True)
+    except OSError:
+        return None
+    if daemon.is_file() and os.access(daemon, os.X_OK):
+        return str(daemon)
+    return None
+
+
 def run_desktop(marker, command):
     """Start and supervise services and the VPN in the same private namespaces."""
     if os.geteuid() != 0:
@@ -460,6 +477,16 @@ def run_desktop(marker, command):
             print("Private Secret Service unavailable. Some VPN clients need gnome-keyring.", flush=True)
 
         print("Private NetworkManager and desktop buses are ready.", flush=True)
+        if lantern_daemon := _lantern_daemon(command):
+            for directory in ("/var/lib/lantern", "/var/log/lantern", "/run/lantern"):
+                Path(directory).mkdir(mode=0o755, parents=True, exist_ok=True)
+            lanternd = start(
+                lantern_daemon, "run", "--log-level=warn",
+                "--data-path=/var/lib/lantern", "--log-path=/var/log/lantern",
+            )
+            _wait(lambda: Path("/var/run/lantern/lanternd.sock").is_socket(),
+                  (lanternd,), lambda: stopped, "Private Lantern daemon", 10)
+            print("Private Lantern daemon is ready.", flush=True)
         app = subprocess.Popen(command, stdin=subprocess.DEVNULL)
         _publish_pid(work / "app-state", app.pid)
         while not stopped and app.poll() is None:

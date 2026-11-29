@@ -403,13 +403,15 @@ class Gateway:
             automatic = self.config.interface == "auto"
             identity = self._vpn_identity(allow_policy=not automatic)
             if identity is None and automatic and time.monotonic() >= next_scan:
-                local = self._local_proxies(detect=True)
-                identity = self._choose_local_proxy(local)
-                if identity is None and not local:
-                    policy = self._vpn_identity()
+                policy = self._vpn_identity()
+                if policy is not None:
                     if policy == pending_policy:
                         identity = policy
                     pending_policy = policy
+                else:
+                    pending_policy = None
+                    local = self._local_proxies(detect=True)
+                    identity = self._choose_local_proxy(local)
                 next_scan = time.monotonic() + 1
             if identity is not None:
                 if self._start_proxy(identity, stop):
@@ -586,6 +588,9 @@ class Gateway:
 table inet vpndock_egress {{
     set vpn {{ type iface_index; }}
     set client_proxy {{ type ipv4_addr . inet_service; }}
+    chain route_egress {{
+        type route hook output priority -155; policy accept;
+    }}
     chain output {{
         type filter hook output priority -5; policy accept;
         meta skuid {PROXY_ID} oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport {MIXED_PORT} accept
@@ -597,8 +602,51 @@ table inet vpndock_egress {{
 }}
 """)
 
+    @staticmethod
+    def _extract_redirect_bypass_mark(ruleset):
+        nat_outputs = set()
+        rules_by_chain = {}
+        for item in ruleset.get("nftables", ()):
+            if chain := item.get("chain"):
+                if (chain.get("table") != "vpndock_egress"
+                        and chain.get("family") in {"inet", "ip"}
+                        and chain.get("type") == "nat"
+                        and chain.get("hook") == "output"):
+                    nat_outputs.add((chain["family"], chain["table"], chain["name"]))
+            elif rule := item.get("rule"):
+                key = (rule.get("family"), rule.get("table"), rule.get("chain"))
+                rules_by_chain.setdefault(key, []).append(rule.get("expr", ()))
+        for key in sorted(nat_outputs):
+            rules = rules_by_chain.get(key, ())
+            if not any("redirect" in expr for rule in rules for expr in rule):
+                continue
+            for rule in rules:
+                if not any("return" in expr or "accept" in expr for expr in rule):
+                    continue
+                matches = [expr["match"] for expr in rule if "match" in expr]
+                if len(matches) != 1:
+                    continue
+                match = matches[0]
+                right = match.get("right")
+                if (match.get("op") == "=="
+                        and match.get("left") == {"meta": {"key": "mark"}}
+                        and type(right) is int and 0 < right <= 0xFFFFFFFF):
+                    return right
+        return None
+
+    def _redirect_bypass_mark(self):
+        try:
+            output = self._network(self.tools["nft"], "-j", "list", "ruleset")
+            return self._extract_redirect_bypass_mark(json.loads(output))
+        except (GatewayError, ValueError):
+            return None
+
     def _allow_egress(self, identity):
-        rules = "flush set inet vpndock_egress vpn\nflush set inet vpndock_egress client_proxy\n"
+        rules = (
+            "flush set inet vpndock_egress vpn\n"
+            "flush set inet vpndock_egress client_proxy\n"
+            "flush chain inet vpndock_egress route_egress\n"
+        )
         if isinstance(identity, LocalProxy):
             host = ipaddress.IPv4Address(identity.host)
             if not host.is_loopback or not 1 <= identity.port <= 65535:
@@ -606,6 +654,15 @@ table inet vpndock_egress {{
             rules += f"add element inet vpndock_egress client_proxy {{ {host} . {identity.port} }}\n"
         elif identity is not None:
             rules += f"add element inet vpndock_egress vpn {{ {int(identity[1])} }}\n"
+            if (mark := self._redirect_bypass_mark()) is not None:
+                # Clients using nftables auto_redirect (such as sing-box / Lantern)
+                # redirect output TCP sockets to a local listener, which breaks
+                # SO_BINDTODEVICE on the VPN TUN and our egress kill switch.
+                # Marking already VPN-bound proxy packets lets them enter the TUN.
+                rules += (
+                    f"add rule inet vpndock_egress route_egress "
+                    f"meta skuid {PROXY_ID} meta oif @vpn ip protocol tcp meta mark set {mark:#x}\n"
+                )
         self._network(self.tools["nft"], "-f", "-", input_text=rules)
 
     def _egress_active(self, identity):
@@ -691,7 +748,7 @@ table inet vpndock_egress {{
                 raise GatewayError("The proxy or relay stopped.")
             identity = self.vpn_interface
             if (not self._egress_active(identity)
-                    or (isinstance(identity, LocalProxy) and self._vpn_identity(allow_policy=False) is not None)):
+                    or (isinstance(identity, LocalProxy) and self._vpn_identity() is not None)):
                 self._allow_egress(None)
                 self._stop_proxy()
                 self.output("VPN Dock", "The selected VPN path changed. Waiting for an active tunnel or client proxy.")

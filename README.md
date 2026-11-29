@@ -25,8 +25,8 @@ Linux dependencies below still apply. Mark the downloaded file as runnable
 if needed and launch it directly.
 
 ```sh
-chmod +x VPN-Dock-0.7.1-linux-x86_64
-./VPN-Dock-0.7.1-linux-x86_64
+chmod +x VPN-Dock-0.7.2-linux-x86_64
+./VPN-Dock-0.7.2-linux-x86_64
 ```
 
 From the extracted source package, run
@@ -101,7 +101,7 @@ Run `./run-vpndock --check-runtime` to check the setup.
 
 ```sh
 VPNDOCK_SING_BOX=/path/to/sing-box /usr/bin/python3 tests/integration.py
-./packaging/make-portable.sh /tmp/VPN-Dock-0.7.1-linux-x86_64
+./packaging/make-portable.sh /tmp/VPN-Dock-0.7.2-linux-x86_64
 ./packaging/make-release.sh /tmp
 ```
 
