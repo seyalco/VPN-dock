@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 from html import escape
 from ipaddress import IPv4Address
+import json
 import os
 from pathlib import Path
 import re
@@ -27,6 +28,26 @@ HOME = f"{RUNTIME}/home"
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 DCONF_PATH = SYSTEM_PATH + ":/usr/libexec:/usr/lib/dconf:/usr/lib/x86_64-linux-gnu:/usr/lib/aarch64-linux-gnu"
 DESKTOP_TOOLS = ("dbus-daemon", "dbus-send", "NetworkManager", "nmcli")
+NM_BRIDGE = "vpndock-br0"
+NM_VETH_PORT = "vpndock-nm0"
+NM_VETH_PEER = "vpndock-nm1"
+NM_BRIDGE_CIDR = "198.51.100.5/30"
+NM_BRIDGE_IP = "198.51.100.5"
+NM_PEER_CIDR = "198.51.100.6/30"
+NM_PEER_IP = "198.51.100.6"
+NM_UPLINK_METRIC = "60000"
+NM_FORWARD_TABLE = "199"
+NM_FORWARD_PREF = "100"
+NM_INTERNAL_INTERFACES = frozenset({NM_BRIDGE, NM_VETH_PORT, NM_VETH_PEER})
+_NM_VPN_PLUGIN_DIRS = ("/usr/lib/NetworkManager/VPN", "/lib/NetworkManager/VPN")
+_NM_VPN_LIB_DIRS = (
+    "/usr/lib64/NetworkManager",
+    "/usr/lib/NetworkManager",
+    "/usr/lib/x86_64-linux-gnu/NetworkManager",
+    "/usr/lib/aarch64-linux-gnu/NetworkManager",
+)
+_MAX_NM_PLUGIN_SPEC_BYTES = 1024 * 1024
+_MAX_NM_PLUGIN_LIB_BYTES = 16 * 1024 * 1024
 _PROTON_EXECUTABLES = frozenset({"protonvpn-app", "protonvpn", "protonvpn-cli", "proton-vpn-gtk-app"})
 _NORDVPN_EXECUTABLES = frozenset({"nordvpn-gui", "nordvpn"})
 _ICON_ALIASES = {
@@ -333,7 +354,7 @@ def _bus_config(kind, path, dconf_activation=None):
 
 
 def _nm_config(uplink):
-    unmanaged = sorted({"vpngate0", "vpd-ingress", uplink})
+    unmanaged = sorted({"vpngate0", "vpd-ingress", NM_VETH_PEER, uplink})
     interfaces = ";".join(f"interface-name:{name}" for name in unmanaged)
     return f"""[main]
 plugins=keyfile
@@ -349,6 +370,80 @@ unmanaged-devices={interfaces}
 [connectivity]
 enabled=false
 """
+
+
+def _copy_regular_nm_file(source, destination, mode, max_bytes):
+    info = source.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+        return False
+    shutil.copyfile(source, destination)
+    destination.chmod(mode)
+    return True
+
+
+def _stage_nm_vpn_plugins(data, *, plugin_dirs=_NM_VPN_PLUGIN_DIRS, lib_dirs=_NM_VPN_LIB_DIRS):
+    """Copy NM VPN specs and editor libraries so they are owned by UID 0 in the userns."""
+    args = []
+    seen_plugin_dirs = set()
+    plugin_root = data / "nm-vpn-plugins"
+    for raw_dir in plugin_dirs:
+        candidate = Path(raw_dir)
+        if not candidate.is_dir():
+            continue
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved in seen_plugin_dirs:
+            continue
+        seen_plugin_dirs.add(resolved)
+        staged = plugin_root / f"dir-{len(seen_plugin_dirs)}"
+        copied = False
+        for entry in sorted(resolved.iterdir()):
+            if entry.suffix != ".name":
+                continue
+            try:
+                if not copied:
+                    plugin_root.mkdir(mode=0o755, exist_ok=True)
+                    staged.mkdir(mode=0o755, exist_ok=True)
+                if _copy_regular_nm_file(entry, staged / entry.name, 0o644, _MAX_NM_PLUGIN_SPEC_BYTES):
+                    copied = True
+            except OSError:
+                continue
+        if copied:
+            args.extend(("--ro-bind", str(staged), str(resolved)))
+
+    seen_lib_dirs = set()
+    seen_lib_targets = set()
+    lib_root = data / "nm-vpn-libs"
+    for raw_dir in lib_dirs:
+        candidate = Path(raw_dir)
+        if not candidate.is_dir():
+            continue
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved in seen_lib_dirs:
+            continue
+        seen_lib_dirs.add(resolved)
+        staged_dir = lib_root / f"dir-{len(seen_lib_dirs)}"
+        for entry in sorted(resolved.iterdir()):
+            if not (entry.name.startswith("libnm-vpn-plugin-") and entry.name.endswith(".so")):
+                continue
+            target = resolved / entry.name
+            if target in seen_lib_targets:
+                continue
+            try:
+                lib_root.mkdir(mode=0o755, exist_ok=True)
+                staged_dir.mkdir(mode=0o755, exist_ok=True)
+                destination = staged_dir / entry.name
+                if _copy_regular_nm_file(entry, destination, 0o755, _MAX_NM_PLUGIN_LIB_BYTES):
+                    seen_lib_targets.add(target)
+                    args.extend(("--ro-bind", str(destination), str(target)))
+            except OSError:
+                continue
+    return args
 
 
 def _selected_mounts(hidden, home, protected, working_directory, executable):
@@ -457,8 +552,17 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
     _write(data / "machine-id", secrets.token_hex(16) + "\n")
     _write(data / "resolv.conf", f"nameserver {resolver}\noptions timeout:3 attempts:2\n")
     _write(data / "hosts", "127.0.0.1 localhost vpndock\n::1 localhost\n")
-    _write(data / "passwd", f"root:x:0:0:VPN Dock desktop:{HOME}:/bin/sh\nnobody:x:65534:65534:Nobody:/:/sbin/nologin\n")
-    group_entries = "root:x:0:\nnobody:x:65534:\n" + ("nordvpn:x:0:root\n" if is_nordvpn else "")
+    _write(data / "passwd", (
+        f"root:x:0:0:VPN Dock desktop:{HOME}:/bin/sh\n"
+        "nm-openvpn:x:0:0:NetworkManager OpenVPN:/:/sbin/nologin\n"
+        "nobody:x:65534:65534:Nobody:/:/sbin/nologin\n"
+    ))
+    group_entries = (
+        "root:x:0:\n"
+        "nm-openvpn:x:0:\n"
+        "nobody:x:65534:\n"
+        + ("nordvpn:x:0:root\n" if is_nordvpn else "")
+    )
     _write(data / "group", group_entries)
     _write(data / "nsswitch.conf", "passwd: files\ngroup: files\nshadow: files\nhosts: files dns\n")
 
@@ -548,6 +652,7 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
             resolved = str(Path(path).resolve())
             if resolved not in args:
                 args.extend(("--tmpfs", resolved))
+    args.extend(_stage_nm_vpn_plugins(data))
 
     environment = {
         "HOME": HOME,
@@ -565,6 +670,7 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
         "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
         "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={SYSTEM_BUS}",
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path={SESSION_BUS}",
+        "VPNDOCK_UPLINK": uplink,
     }
     if activation:
         environment.update(GSETTINGS_BACKEND="dconf", DCONF_PROFILE=str(data / "dconf-profile"))
@@ -648,6 +754,140 @@ def _lantern_daemon(command):
     return None
 
 
+def _write_sysctl(rel_path, value, *, required=False):
+    target = Path("/proc/sys", rel_path)
+    try:
+        target.write_text(f"{value}\n", encoding="ascii")
+    except OSError as error:
+        if required:
+            raise DesktopError(f"Could not configure sysctl {rel_path}: {error}.") from error
+
+
+def _write_consolekit_session():
+    """Expose an active local root session for NetworkManager's NMSessionMonitor."""
+    ck_dir = Path("/run/ConsoleKit")
+    ck_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    db = ck_dir / "database"
+    db.write_text("[Session 1]\nuid=0\nis_active=true\nis_local=true\n", encoding="utf-8")
+    db.chmod(0o644)
+
+
+def _run_tool(args, *, input_text=None, timeout=5, label="command"):
+    try:
+        result = subprocess.run(
+            args, input=input_text, capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise DesktopError(f"Failed to run {label}: {error}.") from error
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        suffix = f": {detail[0][:200]}" if detail else ""
+        raise DesktopError(f"Private desktop {label} failed{suffix}")
+    return result.stdout
+
+
+def _uplink_default_route(ip_tool, uplink):
+    """Return (gateway, onlink) for the active IPv4 default route on uplink."""
+    try:
+        shown = subprocess.run(
+            [ip_tool, "-j", "-4", "route", "show", "default", "dev", uplink],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, check=False,
+        )
+        if shown.returncode == 0 and shown.stdout.strip():
+            entries = json.loads(shown.stdout)
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("dst", "default") == "default":
+                        flags = entry.get("flags", ()) or ()
+                        return entry.get("gateway"), "onlink" in flags
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
+    try:
+        probed = subprocess.run(
+            [ip_tool, "-j", "-4", "route", "get", "1.1.1.1"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3, check=False,
+        )
+        if probed.returncode == 0 and probed.stdout.strip():
+            entries = json.loads(probed.stdout)
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("dev") == uplink:
+                        return entry.get("gateway"), False
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None, False
+
+
+def _prepare_nm_uplink_forwarding(uplink):
+    """Set up veth + policy-routed masquerading from NetworkManager's bridge to uplink."""
+    if not uplink or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", uplink):
+        return False
+    ip_tool = shutil.which("ip", path=SYSTEM_PATH)
+    nft_tool = shutil.which("nft", path=SYSTEM_PATH)
+    if not ip_tool or not nft_tool:
+        return False
+
+    gateway, onlink = _uplink_default_route(ip_tool, uplink)
+    _run_tool([ip_tool, "link", "add", NM_VETH_PORT, "type", "veth", "peer", "name", NM_VETH_PEER],
+              label="NM uplink veth creation")
+    _run_tool([ip_tool, "addr", "add", NM_PEER_CIDR, "dev", NM_VETH_PEER], label="NM peer address setup")
+    _run_tool([ip_tool, "link", "set", NM_VETH_PORT, "up"], label="NM port link up")
+    _run_tool([ip_tool, "link", "set", NM_VETH_PEER, "up"], label="NM peer link up")
+
+    _write_sysctl("net/ipv4/ip_forward", "1", required=True)
+    _write_sysctl("net/ipv4/conf/all/rp_filter", "0")
+    _write_sysctl(f"net/ipv4/conf/{uplink}/rp_filter", "0")
+    _write_sysctl(f"net/ipv4/conf/{NM_VETH_PEER}/rp_filter", "0")
+    _write_sysctl(f"net/ipv4/conf/{NM_VETH_PEER}/accept_local", "1", required=True)
+
+    route_cmd = [ip_tool, "-4", "route", "replace", "default"]
+    if gateway:
+        route_cmd.extend(["via", gateway])
+    route_cmd.extend(["dev", uplink])
+    if gateway and onlink:
+        route_cmd.append("onlink")
+    route_cmd.extend(["table", NM_FORWARD_TABLE])
+    _run_tool(route_cmd, label="NM forwarding route")
+    _run_tool([ip_tool, "-4", "rule", "add", "pref", NM_FORWARD_PREF,
+               "iif", NM_VETH_PEER, "lookup", NM_FORWARD_TABLE], label="NM forwarding rule")
+
+    nft_rules = (
+        "table ip vpndock_nm_nat {\n"
+        "    chain raw_output {\n"
+        "        type filter hook output priority raw; policy accept;\n"
+        f'        oifname "{NM_BRIDGE}" ip saddr {NM_BRIDGE_IP} notrack\n'
+        "    }\n"
+        "    chain postrouting {\n"
+        "        type nat hook postrouting priority srcnat; policy accept;\n"
+        f'        iifname "{NM_VETH_PEER}" oifname "{uplink}" ip saddr {NM_BRIDGE_IP} masquerade\n'
+        "    }\n"
+        "}\n"
+    )
+    _run_tool([nft_tool, "-f", "-"], input_text=nft_rules, label="NM forwarding NAT")
+    return True
+
+
+def _activate_nm_uplink(nmcli):
+    """Expose a managed bridge uplink in NetworkManager without overriding the real default route."""
+    _run_tool([
+        nmcli, "connection", "add", "type", "bridge", "ifname", NM_BRIDGE,
+        "con-name", "vpndock-uplink", "bridge.stp", "no", "bridge.forward-delay", "0",
+        "ipv4.method", "manual", "ipv4.addresses", NM_BRIDGE_CIDR,
+        "ipv4.gateway", NM_PEER_IP, "ipv4.route-metric", NM_UPLINK_METRIC,
+        "ipv6.method", "disabled", "connection.autoconnect", "no",
+    ], label="NM uplink bridge profile")
+    _run_tool([
+        nmcli, "connection", "add", "type", "bridge-slave", "ifname", NM_VETH_PORT,
+        "con-name", "vpndock-uplink-port", "master", NM_BRIDGE,
+        "connection.autoconnect", "no",
+    ], label="NM uplink port profile")
+    _run_tool([nmcli, "connection", "up", "vpndock-uplink"], label="NM uplink activation")
+    _run_tool([nmcli, "connection", "up", "vpndock-uplink-port"], label="NM uplink port activation")
+    _write_sysctl(f"net/ipv4/conf/{NM_BRIDGE}/rp_filter", "0")
+    _write_sysctl(f"net/ipv4/conf/{NM_BRIDGE}/accept_local", "1", required=True)
+
+
 def run_desktop(marker, command):
     """Start and supervise services and the VPN in the same private namespaces."""
     if os.geteuid() != 0:
@@ -665,6 +905,7 @@ def run_desktop(marker, command):
     work = Path(marker).parent
     data = work / "desktop"
     unlock = os.environ.pop("VPNDOCK_KEYRING_UNLOCK", "") == "1"
+    uplink = os.environ.pop("VPNDOCK_UPLINK", "")
     stopped = False
     services = []
     optional_services = []
@@ -684,6 +925,8 @@ def run_desktop(marker, command):
 
     try:
         _wait(lambda: Path(marker).is_file(), (), lambda: stopped, "Private uplink", 25)
+        _write_consolekit_session()
+        nm_uplink_ready = _prepare_nm_uplink_forwarding(uplink) if uplink else False
         for kind, socket in (("system", SYSTEM_BUS), ("session", SESSION_BUS)):
             process = start(tools["dbus-daemon"], "--nofork", f"--config-file={data / (kind + '.conf')}")
             _wait(lambda: Path(socket).is_socket(), (process,), lambda: stopped, f"Private {kind} D-Bus", 5)
@@ -691,6 +934,8 @@ def run_desktop(marker, command):
         manager = start(tools["NetworkManager"], "--no-daemon", "--log-level=WARN")
         _wait(lambda: _has_name(tools["dbus-send"], "system", "org.freedesktop.NetworkManager"),
               (manager,), lambda: stopped, "Private NetworkManager", 14)
+        if nm_uplink_ready:
+            _activate_nm_uplink(tools["nmcli"])
 
         if keyring := shutil.which("gnome-keyring-daemon", path=SYSTEM_PATH):
             if unlock:

@@ -14,17 +14,66 @@ gi.require_version("Adw", "1")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
 
+from . import __version__
 from .core import Config, Gateway, GatewayError, SingBoxMissingError, find_sing_box
 from .ingress import Upstream
 from .settings import (
     SavedClient, Settings, load_settings, remove_saved_client,
     sanitize_upstream, save_settings, upsert_saved_client,
 )
-from .validation import NATIVE_PACKAGE_WARNING, SandboxedPackageError, validate_native
+from .validation import SandboxedPackageError, validate_native
 
 APP_ID = "io.github.vpndock.VpnDock"
 STYLE = Path(__file__).with_name("style.css")
 ICON = Path(__file__).with_name("vpndock.png")
+HELP_SECTIONS = (
+    (
+        "What VPN Dock does",
+        (
+            ("Isolated VPN box",
+             "Runs your VPN client inside private network, mount, PID, D-Bus, and NetworkManager namespaces without changing your host routes."),
+            ("Local SOCKS5 & HTTP proxies",
+             "Exposes the active VPN connection on 127.0.0.1 (default port 1089, IPv4 TCP) so selected browsers, apps, or tools like Tundock can use it."),
+            ("Fail-closed kill switch",
+             "Uses private nftables rules so if the VPN disconnects, proxy forwarding stops immediately instead of leaking over your regular connection."),
+        ),
+    ),
+    (
+        "How to use it",
+        (
+            ("1. Choose a VPN client",
+             "Pick an app from Installed apps, Browse, or Terminal command…. Recent clients remain pinned as quick-select pills."),
+            ("2. Upstream SOCKS5 (optional)",
+             "Leave empty for direct internet access, or enter another SOCKS5 proxy (such as socks5://127.0.0.3:2080) to chain your VPN through it."),
+            ("3. Start and connect",
+             "Click Start, then sign in and connect inside the VPN window that opens. Keep VPN interface set to auto for automatic detection."),
+            ("4. Point your apps to VPN Dock",
+             "When status becomes Ready, copy the socks5:// or http:// address into your target app or browser. Click Stop to end the VPN and proxy."),
+        ),
+    ),
+    (
+        "Supported clients & protocols",
+        (
+            ("Compatible clients",
+             "Native Linux .rpm / .deb or standalone Wayland and CLI clients that create a TUN/WireGuard interface, use NetworkManager, or open a local proxy — including Proton VPN, Lantern, NordVPN, OpenVPN, and WireGuard."),
+            ("Proton VPN over an upstream SOCKS5 proxy",
+             "In Proton VPN Settings → Connection, enable \"Use Proton VPN protocols\" (Smart, WireGuard TCP, or Stealth) or choose OpenVPN (TCP). Plain WireGuard (UDP) and OpenVPN (UDP) only work in direct mode (Upstream SOCKS5 empty)."),
+            ("Unsupported packages",
+             "Flatpak, Snap, browser extensions, and X11-only GUI apps are blocked because they cannot safely run inside VPN Dock's isolated namespace."),
+        ),
+    ),
+    (
+        "Profiles & troubleshooting",
+        (
+            ("Saved profiles",
+             "Each VPN client keeps its own isolated profile and keyring under ~/.config/vpndock/, so logins and setup persist across launches without touching host configs."),
+            ("Remembered settings",
+             "Your last client, local port, saved shortcuts, and sanitized upstream address (without credentials) are stored in ~/.config/vpndock/settings.json."),
+            ("Activity log",
+             "Expand Activity log at the bottom of the main window to inspect live VPN, NetworkManager, and proxy messages if a connection fails."),
+        ),
+    ),
+)
 
 
 def app_icon(size):
@@ -136,6 +185,7 @@ class Window(Adw.ApplicationWindow):
         self._gateway = None
         self._closing = False
         self._confirmation = None
+        self._help_window = None
         self._state = None
         self._ready_once = False
         self._saved = load_settings()
@@ -148,7 +198,12 @@ class Window(Adw.ApplicationWindow):
         header = Adw.HeaderBar()
         header.add_css_class("dock-header")
         title = label("VPN Dock", "dock-wordmark")
-        header.set_title_widget(row(app_icon(24), title, spacing=7))
+        version_badge = label(f"v{__version__}", "version-pill")
+        header.set_title_widget(row(app_icon(24), title, version_badge, spacing=7))
+        help_button = action_button("Help", "help-browser-symbolic")
+        help_button.set_tooltip_text("How VPN Dock works and supported clients")
+        help_button.connect("clicked", self._show_help)
+        header.pack_end(help_button)
 
         intro_title = label("VPN to local proxy", "dock-headline", wrap=True)
         intro_copy = label(
@@ -282,18 +337,69 @@ class Window(Adw.ApplicationWindow):
         self.overlay.add_toast(Adw.Toast(title=f"{title} address copied."))
 
     def _compatibility(self, *_):
-        dialog = Adw.MessageDialog(
-            transient_for=self, heading="VPN client compatibility",
-            body="Choose a native executable that creates a TUN or WireGuard interface or uses the private "
-                 "NetworkManager. A terminal client must stay in the foreground and be able to authenticate "
-                 "without an interactive prompt.\n\n"
-                 "The local SOCKS5 and HTTP CONNECT addresses accept IPv4 TCP. With an upstream SOCKS5 "
-                 "proxy, the VPN transport itself must use IPv4 TCP.\n\n"
-                 f"{NATIVE_PACKAGE_WARNING}",
+        self._show_help()
+
+    def _show_help(self, *_):
+        if self._help_window is not None:
+            self._help_window.present()
+            return
+        help_window = Adw.Window(
+            title="VPN Dock Help", transient_for=self, modal=True,
+            default_width=560, default_height=620,
         )
-        dialog.add_response("close", "Close")
-        dialog.set_close_response("close")
-        dialog.present()
+        help_window.add_css_class("vpn-dock")
+        help_header = Adw.HeaderBar(show_end_title_buttons=True)
+        help_header.add_css_class("dock-header")
+        help_header.set_title_widget(row(
+            label("Help", "dock-wordmark"),
+            label(f"v{__version__}", "version-pill"),
+            spacing=7,
+        ))
+
+        sections = []
+        for section_title, items in HELP_SECTIONS:
+            item_widgets = []
+            for lead, detail in items:
+                item = Gtk.Label(xalign=0, wrap=True)
+                item.set_markup(
+                    f"<b>{GLib.markup_escape_text(lead)}:</b> {GLib.markup_escape_text(detail)}"
+                )
+                item.add_css_class("help-item")
+                item_widgets.append(item)
+            card = stack(label(section_title, "section-title"), *item_widgets, spacing=8)
+            card.add_css_class("dock-card")
+            card.add_css_class("help-card")
+            sections.append(card)
+
+        body = stack(*sections, spacing=10)
+        body.add_css_class("help-content")
+        clamp = Adw.Clamp(maximum_size=640, child=body)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, child=clamp)
+
+        close_button = Gtk.Button(label="Close")
+        close_button.connect("clicked", lambda *_: help_window.close())
+        footer = row(Gtk.Box(hexpand=True), close_button)
+        footer.add_css_class("dock-footer")
+        help_window.set_content(stack(help_header, scroll, footer))
+
+        key_controller = Gtk.EventControllerKey()
+
+        def on_key(_, keyval, _keycode, _state):
+            if keyval == Gdk.KEY_Escape:
+                help_window.close()
+                return True
+            return False
+
+        key_controller.connect("key-pressed", on_key)
+        help_window.add_controller(key_controller)
+
+        def on_close(*_):
+            self._help_window = None
+            return False
+
+        help_window.connect("close-request", on_close)
+        self._help_window = help_window
+        help_window.present()
 
     def show_error_dialog(self, title, error):
         self._set_status("error", title, str(error))

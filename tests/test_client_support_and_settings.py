@@ -5,18 +5,25 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from vpngate import desktop
+from vpngate import __version__, core, desktop, ui
 from vpngate.desktop import (
     DesktopError,
     HOME,
+    NM_BRIDGE,
+    NM_VETH_PEER,
+    NM_VETH_PORT,
     _host_gtk_appearance,
     _is_proton_client,
+    _nm_config,
     _nordvpn_daemon,
     _seed_nordvpn_template,
+    _stage_nm_vpn_plugins,
+    _uplink_default_route,
     desktop_keyring,
     desktop_mounts,
     desktop_profile,
@@ -339,6 +346,114 @@ class DesktopSupportTest(unittest.TestCase):
                     work4.mkdir()
                     with self.assertRaisesRegex(DesktopError, "/etc/Proton"):
                         desktop_mounts(work4, "1.1.1.1", "vpngate0", executable=str(proton), profile=profile)
+
+    def test_nm_config_leaves_bridge_managed_and_peer_unmanaged(self):
+        cfg = _nm_config("vpd-ingress")
+        unmanaged_line = next(line for line in cfg.splitlines() if line.startswith("unmanaged-devices="))
+        self.assertIn(f"interface-name:{NM_VETH_PEER}", unmanaged_line)
+        self.assertIn("interface-name:vpngate0", unmanaged_line)
+        self.assertIn("interface-name:vpd-ingress", unmanaged_line)
+        self.assertNotIn(f"interface-name:{NM_BRIDGE}", unmanaged_line)
+        self.assertNotIn(f"interface-name:{NM_VETH_PORT}", unmanaged_line)
+
+    def test_stage_nm_vpn_plugins_copies_regular_specs_and_libs_only(self):
+        plugin_dir = self.root / "vpn-specs"
+        plugin_dir.mkdir()
+        (plugin_dir / "nm-protun.name").write_text("[VPN Connection]\nname=protun\n", encoding="utf-8")
+        (plugin_dir / "ignore.txt").write_text("ignored", encoding="utf-8")
+        (plugin_dir / "symlink.name").symlink_to(plugin_dir / "nm-protun.name")
+
+        lib_dir = self.root / "nm-libs"
+        lib_dir.mkdir()
+        so_file = lib_dir / "libnm-vpn-plugin-openvpn.so"
+        so_file.write_bytes(b"ELF")
+        so_file.chmod(0o755)
+        (lib_dir / "libnm-vpn-plugin-link.so").symlink_to(so_file)
+        (lib_dir / "libnm-device-plugin-wifi.so").write_bytes(b"ELF")
+
+        data = self.root / "desktop-data"
+        data.mkdir()
+        # Pass duplicate/symlinked paths to verify resolved deduplication.
+        link_plugin_dir = self.root / "vpn-specs-link"
+        link_plugin_dir.symlink_to(plugin_dir)
+
+        args = _stage_nm_vpn_plugins(
+            data,
+            plugin_dirs=(str(plugin_dir), str(link_plugin_dir), str(self.root / "missing")),
+            lib_dirs=(str(lib_dir), str(self.root / "missing-libs")),
+        )
+        ro_binds = dict(_pair_args(args, "--ro-bind"))
+        staged_spec_dirs = [src for src, dst in ro_binds.items() if dst == str(plugin_dir.resolve())]
+        self.assertEqual(len(staged_spec_dirs), 1)
+        staged_dir = Path(staged_spec_dirs[0])
+        self.assertTrue((staged_dir / "nm-protun.name").is_file())
+        self.assertEqual(stat.S_IMODE((staged_dir / "nm-protun.name").stat().st_mode), 0o644)
+        self.assertFalse((staged_dir / "ignore.txt").exists())
+        self.assertFalse((staged_dir / "symlink.name").exists())
+
+        staged_libs = [src for src, dst in ro_binds.items() if dst == str(so_file.resolve())]
+        self.assertEqual(len(staged_libs), 1)
+        self.assertEqual(stat.S_IMODE(Path(staged_libs[0]).stat().st_mode), 0o755)
+        self.assertFalse(any("link.so" in dst or "device-plugin" in dst for dst in ro_binds.values()))
+
+    def test_desktop_mounts_includes_nm_openvpn_identity_uplink_and_plugins(self):
+        fake_tools = {name: "/usr/bin/true" for name in desktop.DESKTOP_TOOLS}
+        exe = self._make_exec(self.root / "bin/openvpn")
+        work = self.work / "nm"
+        work.mkdir()
+        with patch("vpngate.desktop._system_tools", return_value=fake_tools):
+            args = desktop_mounts(work, "1.1.1.1", "vpd-ingress", executable=str(exe))
+
+        passwd_text = (work / "desktop/passwd").read_text(encoding="utf-8")
+        group_text = (work / "desktop/group").read_text(encoding="utf-8")
+        self.assertIn("nm-openvpn:x:0:0:", passwd_text)
+        self.assertIn("nm-openvpn:x:0:", group_text)
+        envs = dict(_pair_args(args, "--setenv"))
+        self.assertEqual(envs["VPNDOCK_UPLINK"], "vpd-ingress")
+        if Path("/usr/lib/NetworkManager/VPN").is_dir() and any(Path("/usr/lib/NetworkManager/VPN").glob("*.name")):
+            ro_binds = dict(_pair_args(args, "--ro-bind"))
+            self.assertIn(str(Path("/usr/lib/NetworkManager/VPN").resolve()), ro_binds.values())
+
+    def test_uplink_default_route_parses_gateway_onlink_and_fallback(self):
+        with patch("vpngate.desktop.subprocess.run", return_value=subprocess.CompletedProcess(
+            ["ip"], 0, json.dumps([{"dst": "default", "gateway": "10.0.0.1", "flags": ["onlink"]}]), "",
+        )):
+            self.assertEqual(_uplink_default_route("ip", "vpngate0"), ("10.0.0.1", True))
+
+        with patch("vpngate.desktop.subprocess.run", return_value=subprocess.CompletedProcess(
+            ["ip"], 0, json.dumps([{"dst": "default", "dev": "vpd-ingress"}]), "",
+        )):
+            self.assertEqual(_uplink_default_route("ip", "vpd-ingress"), (None, False))
+
+        with patch("vpngate.desktop.subprocess.run", side_effect=[
+            subprocess.CompletedProcess(["ip"], 0, "[]", ""),
+            subprocess.CompletedProcess(["ip"], 0, json.dumps([{"dst": "1.1.1.1", "gateway": "198.51.100.2", "dev": "vpd-ingress"}]), ""),
+        ]):
+            self.assertEqual(_uplink_default_route("ip", "vpd-ingress"), ("198.51.100.2", False))
+
+    def test_core_excludes_internal_nm_interfaces(self):
+        for iface in (NM_BRIDGE, NM_VETH_PORT, NM_VETH_PEER):
+            self.assertFalse(core.Gateway._vpn_link({"ifname": iface, "linkinfo": {"info_kind": "tun", "info_data": {"type": "tun"}}}))
+            with self.assertRaises(core.GatewayError):
+                core.Config(command="/bin/true", interface=iface, port=1089).argv()
+
+    def test_version_and_help_sections_cover_clients_and_protocols(self):
+        self.assertEqual(__version__, "0.8.0")
+        self.assertGreaterEqual(len(ui.HELP_SECTIONS), 4)
+        rendered = "\n".join(
+            f"{title}\n" + "\n".join(f"{lead}: {detail}" for lead, detail in items)
+            for title, items in ui.HELP_SECTIONS
+        )
+        for expected in (
+            "127.0.0.1",
+            "Proton VPN",
+            "Use Proton VPN protocols",
+            "Lantern",
+            "NordVPN",
+            "Flatpak",
+            "~/.config/vpndock/",
+        ):
+            self.assertIn(expected, rendered)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 
+from .desktop import NM_BRIDGE, NM_INTERNAL_INTERFACES, NM_VETH_PEER, NM_VETH_PORT
 from .ingress import RELAY_PORT, UPLINK_INTERFACE as CHAIN_UPLINK, Upstream, start_chained
 from .local_proxy import LocalProxy
 
@@ -55,7 +56,8 @@ class Config:
 
     def argv(self):
         if (not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", self.interface)
-                or self.interface in {UPLINK, CHAIN_UPLINK, "lo", ".", ".."} or self.interface.startswith("-")):
+                or self.interface in {UPLINK, CHAIN_UPLINK, *NM_INTERNAL_INTERFACES, "lo", ".", ".."}
+                or self.interface.startswith("-")):
             raise GatewayError("Enter the private VPN interface name, for example tun0 or wg0.")
         if not isinstance(self.port, int) or not 1024 <= self.port <= 65535:
             raise GatewayError("Choose a local TCP port from 1024 to 65535.")
@@ -461,6 +463,7 @@ class Gateway:
                 self.tools["bwrap"], "--userns", str(user), "--uid", "0", "--gid", "0",
                 "--unshare-net", "--unshare-pid", "--die-with-parent",
                 "--cap-add", "CAP_NET_ADMIN", "--cap-add", "CAP_NET_RAW",
+                "--cap-add", "CAP_SETUID", "--cap-add", "CAP_SETGID",
                 # A private UID 0 can then set up child user namespaces for
                 # desktop helpers such as sandboxed image decoders.
                 "--cap-add", "CAP_SETFCAP", "--info-fd", str(write_fd),
@@ -545,7 +548,7 @@ class Gateway:
 
     @staticmethod
     def _vpn_link(link):
-        if link["ifname"] in {UPLINK, CHAIN_UPLINK, "lo"}:
+        if link["ifname"] in {UPLINK, CHAIN_UPLINK, *NM_INTERNAL_INTERFACES, "lo"}:
             return False
         info = link.get("linkinfo", {})
         kind = info.get("info_kind")
@@ -599,7 +602,7 @@ table inet vpndock_egress {{
         type filter hook output priority -5; policy accept;
         meta skuid {PROXY_ID} oifname "lo" ip saddr 127.0.0.1 ip daddr 127.0.0.1 tcp sport {MIXED_PORT} accept
         meta skuid {PROXY_ID} oifname "lo" ip daddr . tcp dport @client_proxy accept
-        meta skuid {PROXY_ID} oifname {{ "{UPLINK}", "{CHAIN_UPLINK}" }} counter drop
+        meta skuid {PROXY_ID} oifname {{ "{UPLINK}", "{CHAIN_UPLINK}", "{NM_BRIDGE}", "{NM_VETH_PORT}", "{NM_VETH_PEER}" }} counter drop
         meta skuid {PROXY_ID} meta oif @vpn ip protocol tcp accept
         meta skuid {PROXY_ID} counter drop
     }}

@@ -25,8 +25,8 @@ Linux dependencies below still apply. Mark the downloaded file as runnable
 if needed and launch it directly.
 
 ```sh
-chmod +x VPN-Dock-0.7.3-linux-x86_64
-./VPN-Dock-0.7.3-linux-x86_64
+chmod +x VPN-Dock-0.8.0-linux-x86_64
+./VPN-Dock-0.8.0-linux-x86_64
 ```
 
 From the extracted source package, run
@@ -38,10 +38,14 @@ stable path. VPN Dock follows the desktop’s light or dark appearance setting.
 
 Select an executable from an installed native `.rpm` or `.deb` package,
 commonly under `/usr/bin` or `/opt`, or choose a standalone Linux executable.
-The **Compatibility & Requirements** dialog explains supported launches.
-Flatpak, Snap, browser extensions and X11-only GUI clients are unsupported.
-Use a TCP-based VPN transport through a TCP-only relay such as SOCKS5 or HTTP
-CONNECT. The upstream field in VPN Dock accepts SOCKS5.
+The built-in **Help** window (**Help** / **Compatibility**) explains how VPN
+Dock works and lists supported setups. Flatpak, Snap, browser extensions and
+X11-only GUI clients are unsupported. Native **Proton VPN** (`protonvpn-app`),
+**Lantern**, **NordVPN**, **OpenVPN**, and **WireGuard** clients are supported.
+Use a TCP-based VPN transport through a TCP-only upstream SOCKS5 proxy — for
+example, in Proton VPN enable **"Use Proton VPN protocols"** (*Smart*,
+*WireGuard TCP*, or *Stealth*) or choose **OpenVPN (TCP)**, while leaving
+Upstream SOCKS5 empty for UDP-only *WireGuard* / *OpenVPN (UDP)*.
 
 A native Wayland client can use the private NetworkManager, an IPv4 route
 through a TUN, TAP or WireGuard interface, or an application-owned IPv4
@@ -105,7 +109,7 @@ Run `./run-vpndock --check-runtime` to check the setup.
 
 ```sh
 VPNDOCK_SING_BOX=/path/to/sing-box /usr/bin/python3 tests/integration.py
-./packaging/make-portable.sh /tmp/VPN-Dock-0.7.3-linux-x86_64
+./packaging/make-portable.sh /tmp/VPN-Dock-0.8.0-linux-x86_64
 ./packaging/make-release.sh /tmp
 ```
 
