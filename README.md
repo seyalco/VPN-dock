@@ -25,8 +25,8 @@ Linux dependencies below still apply. Mark the downloaded file as runnable
 if needed and launch it directly.
 
 ```sh
-chmod +x VPN-Dock-0.7.2-linux-x86_64
-./VPN-Dock-0.7.2-linux-x86_64
+chmod +x VPN-Dock-0.7.3-linux-x86_64
+./VPN-Dock-0.7.3-linux-x86_64
 ```
 
 From the extracted source package, run
@@ -55,7 +55,11 @@ and generated unlock record are stored in owner-only directories under
 `${XDG_CONFIG_HOME:-$HOME/.config}/vpndock/keyrings`. The application sees its
 private store. The unlock record is supplied to the daemon through a pipe.
 GSettings uses a private dconf writer and user profile when dconf is installed.
-Other desktop settings and application state start fresh each session.
+Each client keeps its own isolated user and daemon state directories under
+`${XDG_CONFIG_HOME:-$HOME/.config}/vpndock/profiles` so onboarding and
+sessions persist across runs, while non-secret UI preferences (including the
+last upstream SOCKS5 address and saved VPN shortcuts) are stored in
+`${XDG_CONFIG_HOME:-$HOME/.config}/vpndock/settings.json`.
 
 ## Network boundaries
 
@@ -101,7 +105,7 @@ Run `./run-vpndock --check-runtime` to check the setup.
 
 ```sh
 VPNDOCK_SING_BOX=/path/to/sing-box /usr/bin/python3 tests/integration.py
-./packaging/make-portable.sh /tmp/VPN-Dock-0.7.2-linux-x86_64
+./packaging/make-portable.sh /tmp/VPN-Dock-0.7.3-linux-x86_64
 ./packaging/make-release.sh /tmp
 ```
 

@@ -27,6 +27,19 @@ HOME = f"{RUNTIME}/home"
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 DCONF_PATH = SYSTEM_PATH + ":/usr/libexec:/usr/lib/dconf:/usr/lib/x86_64-linux-gnu:/usr/lib/aarch64-linux-gnu"
 DESKTOP_TOOLS = ("dbus-daemon", "dbus-send", "NetworkManager", "nmcli")
+_PROTON_EXECUTABLES = frozenset({"protonvpn-app", "protonvpn", "protonvpn-cli", "proton-vpn-gtk-app"})
+_NORDVPN_EXECUTABLES = frozenset({"nordvpn-gui", "nordvpn"})
+_ICON_ALIASES = {
+    "lantern": ("org.getlantern.lantern", "Lantern", "lantern"),
+    "nordvpn-gui": ("com.nordvpn.nordvpn-gui", "NordVPN", "nordvpn-gui"),
+}
+_GTK_APPEARANCE_KEYS = frozenset({
+    "gtk-icon-theme-name",
+    "gtk-cursor-theme-name",
+    "gtk-cursor-theme-size",
+    "gtk-application-prefer-dark-theme",
+    "gtk-font-name",
+})
 
 
 class DesktopError(RuntimeError):
@@ -43,7 +56,7 @@ def _private_directory(path):
     path.mkdir(mode=0o700, exist_ok=True)
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise DesktopError("The VPN Dock keyring directories must be owned by your account with mode 0700.")
+        raise DesktopError("The VPN Dock private directories must be owned by your account with mode 0700.")
     return path
 
 
@@ -53,11 +66,33 @@ def _owner_file(path, flags):
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-            raise DesktopError("The VPN Dock keyring files must be private regular files with mode 0600.")
+            raise DesktopError("The VPN Dock private files must be private regular files with mode 0600.")
         return fd
     except BaseException:
         os.close(fd)
         raise
+
+
+def _xdg_dir(variable, fallback):
+    configured = Path(os.environ.get(variable) or "")
+    if not configured.is_absolute():
+        configured = fallback
+    return configured.resolve()
+
+
+@contextmanager
+def _locked_client_dir(kind, executable, busy_message):
+    configured = _xdg_dir("XDG_CONFIG_HOME", Path.home() / ".config")
+    configured.mkdir(parents=True, exist_ok=True)
+    root = _private_directory(_private_directory(configured / "vpndock") / kind)
+    identity = hashlib.sha256(os.fsencode(Path(executable).resolve())).hexdigest()
+    client = _private_directory(root / identity)
+    with os.fdopen(_owner_file(client / "lock", os.O_CREAT | os.O_RDWR), "r+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise DesktopError(busy_message) from error
+        yield root, client
 
 
 @dataclass(frozen=True)
@@ -81,25 +116,26 @@ class DesktopKeyring:
         return os.fdopen(read_fd, "rb", buffering=0)
 
 
+@dataclass(frozen=True)
+class DesktopProfile:
+    root: Path
+    client: Path
+    config: Path
+    data: Path
+    state: Path
+    system: Path
+
+
 @contextmanager
 def desktop_keyring(executable):
     """Reserve a keyring for this executable without sharing the host secret store."""
     if not shutil.which("gnome-keyring-daemon", path=SYSTEM_PATH):
         yield None
         return
-    configured = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    if not configured.is_absolute():
-        configured = Path.home() / ".config"
-    configured = configured.resolve()
-    configured.mkdir(parents=True, exist_ok=True)
-    root = _private_directory(_private_directory(configured / "vpndock") / "keyrings")
-    identity = hashlib.sha256(os.fsencode(Path(executable).resolve())).hexdigest()
-    client = _private_directory(root / identity)
-    with os.fdopen(_owner_file(client / "lock", os.O_CREAT | os.O_RDWR), "r+b") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise DesktopError("This application's private keyring is in use by another VPN Dock session.") from error
+    with _locked_client_dir(
+        "keyrings", executable,
+        "This application's private keyring is in use by another VPN Dock session.",
+    ) as (root, client):
         data = _private_directory(client / "store")
         unlock = client / "unlock"
         try:
@@ -112,6 +148,138 @@ def desktop_keyring(executable):
                 file.flush()
                 os.fsync(file.fileno())
         yield DesktopKeyring(root, data, unlock)
+
+
+@contextmanager
+def desktop_profile(executable):
+    """Reserve persistent isolated user and daemon state directories for this executable."""
+    with _locked_client_dir(
+        "profiles", executable,
+        "This application's private profile is in use by another VPN Dock session.",
+    ) as (root, client):
+        config = _private_directory(client / "config")
+        data = _private_directory(client / "data")
+        _private_directory(data / "keyrings")
+        state = _private_directory(client / "state")
+        system = _private_directory(client / "system")
+        yield DesktopProfile(root, client, config, data, state, system)
+
+
+def _executable_names(executable):
+    if not executable:
+        return set()
+    path = Path(executable)
+    names = {path.name}
+    try:
+        names.add(path.resolve(strict=True).name)
+    except OSError:
+        pass
+    return {name for name in names if name}
+
+
+def _is_proton_client(executable):
+    return bool(_executable_names(executable) & _PROTON_EXECUTABLES)
+
+
+def _nordvpn_daemon(command):
+    """Find NordVPN's companion daemon when launching NordVPN GUI or CLI."""
+    if not command or not (_executable_names(command[0]) & _NORDVPN_EXECUTABLES):
+        return None
+    located = shutil.which("nordvpnd", path=SYSTEM_PATH)
+    if not located:
+        return None
+    try:
+        daemon = Path(located).resolve(strict=True)
+    except OSError:
+        return None
+    if daemon.is_file() and os.access(daemon, os.X_OK):
+        return str(daemon)
+    return None
+
+
+def _seed_nordvpn_template(data_dir):
+    target = data_dir / "ovpn_template.xslt"
+    if target.exists():
+        return
+    source = Path("/var/lib/nordvpn/data/ovpn_template.xslt")
+    try:
+        if source.is_file():
+            shutil.copyfile(source, target)
+            target.chmod(0o600)
+    except OSError:
+        pass
+
+
+def ensure_desktop_icon_alias(executable):
+    """Install a hidden desktop alias so Wayland taskbars match custom app_ids."""
+    names = _executable_names(executable)
+    alias = next((_ICON_ALIASES[key] for key in _ICON_ALIASES if key in names), None)
+    if alias is None:
+        return None
+    app_id, title, icon = alias
+    data_home = _xdg_dir("XDG_DATA_HOME", Path.home() / ".local/share")
+    applications = data_home / "applications"
+    target = applications / f"{app_id}.desktop"
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={title}\n"
+        f"Icon={icon}\n"
+        "NoDisplay=true\n"
+        "X-VPNDock-IconAlias=true\n"
+    )
+    try:
+        if target.is_symlink() or target.exists():
+            try:
+                existing = target.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                return None
+            if "X-VPNDock-IconAlias=true" not in existing:
+                return None
+            if existing == content:
+                return target
+        applications.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        target.chmod(0o644)
+        return target
+    except OSError:
+        return None
+
+
+def _host_gtk_appearance():
+    """Extract safe GTK visual theme settings without importing arbitrary modules."""
+    config_home = _xdg_dir("XDG_CONFIG_HOME", Path.home() / ".config")
+    lines = []
+    seen = set()
+    for subdir in ("gtk-3.0", "gtk-4.0"):
+        candidate = config_home / subdir / "settings.ini"
+        try:
+            if not candidate.is_file() or candidate.stat().st_size > 64 * 1024:
+                continue
+            raw_lines = candidate.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        in_settings = False
+        for raw in raw_lines:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_settings = stripped == "[Settings]"
+                continue
+            if not in_settings or "=" not in stripped:
+                continue
+            key, _, value = stripped.partition("=")
+            key = key.strip()
+            value = value.strip()
+            if key in _GTK_APPEARANCE_KEYS and key not in seen and value and "\n" not in value and "\r" not in value:
+                lines.append(f"{key}={value}")
+                seen.add(key)
+        if lines:
+            break
+    if not lines:
+        return None
+    return "[Settings]\n" + "\n".join(lines) + "\n"
 
 
 def _system_tools():
@@ -222,8 +390,27 @@ def _selected_mounts(hidden, home, protected, working_directory, executable):
     return args
 
 
+def _ensure_owned_subdir(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise DesktopError("The VPN Dock profile subdirectories must be owned by your account.")
+    return path
+
+
+def _ensure_mount_file(path):
+    if path.is_symlink() or path.exists():
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise DesktopError("The VPN Dock profile configuration files must be regular files owned by your account.")
+        return path
+    fd = _owner_file(path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+    os.close(fd)
+    return path
+
+
 def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_display=False,
-                   executable=None, keyring=None):
+                   executable=None, keyring=None, profile=None):
     """Build the mounts and environment for a fresh private desktop stack."""
     dep = desktop_dependencies(require_display=require_display)
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", uplink):
@@ -239,7 +426,16 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
         if any(path.is_relative_to(keyring.root) for path in protected):
             raise DesktopError("The private keyring directory must be separate from the app and its display.")
         protected += (keyring.root,)
+    if profile:
+        if any(path.is_relative_to(profile.root) for path in protected):
+            raise DesktopError("The private profile directory must be separate from the app and its display.")
+        protected += (profile.root,)
     restore = _selected_mounts(hidden, home, protected, working_directory, executable)
+
+    is_lantern = bool(executable and _lantern_daemon([executable]))
+    is_nordvpn = bool(executable and _nordvpn_daemon([executable]))
+    is_proton = bool(executable and _is_proton_client(executable))
+
     data = work / "desktop"
     data.mkdir(mode=0o700)
     app_state = work / "app-state"
@@ -262,7 +458,8 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
     _write(data / "resolv.conf", f"nameserver {resolver}\noptions timeout:3 attempts:2\n")
     _write(data / "hosts", "127.0.0.1 localhost vpndock\n::1 localhost\n")
     _write(data / "passwd", f"root:x:0:0:VPN Dock desktop:{HOME}:/bin/sh\nnobody:x:65534:65534:Nobody:/:/sbin/nologin\n")
-    _write(data / "group", "root:x:0:\nnobody:x:65534:\n")
+    group_entries = "root:x:0:\nnobody:x:65534:\n" + ("nordvpn:x:0:root\n" if is_nordvpn else "")
+    _write(data / "group", group_entries)
     _write(data / "nsswitch.conf", "passwd: files\ngroup: files\nshadow: files\nhosts: files dns\n")
 
     args = [
@@ -283,14 +480,60 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
     args.extend(("--symlink", "/run", "/var/run", "--symlink", "/etc/machine-id", "/var/lib/dbus/machine-id"))
     for directory in (RUNTIME, HOME, f"{HOME}/config", f"{HOME}/data", f"{HOME}/cache", f"{HOME}/state"):
         args.extend(("--perms", "0700", "--dir", directory))
+    args.extend((
+        "--symlink", f"{HOME}/config", f"{HOME}/.config",
+        "--symlink", f"{HOME}/cache", f"{HOME}/.cache",
+        "--perms", "0700", "--dir", f"{HOME}/.local",
+        "--symlink", f"{HOME}/data", f"{HOME}/.local/share",
+        "--symlink", f"{HOME}/state", f"{HOME}/.local/state",
+    ))
 
     # The marker and the bootstrap script are the only host work paths
     # restored after the host runtime, home and temporary directories are hidden.
     args.extend(("--ro-bind", str(work), str(work), "--ro-bind", str(ROOT), str(ROOT),
                  "--bind", str(app_state), str(app_state)))
     args.extend(restore)
+    if profile:
+        _private_directory(profile.data / "keyrings")
+        args.extend((
+            "--tmpfs", str(profile.root),
+            "--bind", str(profile.config), f"{HOME}/config",
+            "--bind", str(profile.data), f"{HOME}/data",
+            "--bind", str(profile.state), f"{HOME}/state",
+        ))
     if keyring:
         args.extend(("--tmpfs", str(keyring.root), "--bind", str(keyring.data), f"{HOME}/data/keyrings"))
+
+    if gtk_ini := _host_gtk_appearance():
+        gtk_file = _write(data / "gtk-settings.ini", gtk_ini)
+        for gtk_dir in ("gtk-3.0", "gtk-4.0"):
+            if profile:
+                gtk_path = _ensure_owned_subdir(profile.config / gtk_dir)
+                _ensure_mount_file(gtk_path / "settings.ini")
+            else:
+                args.extend(("--perms", "0700", "--dir", f"{HOME}/config/{gtk_dir}"))
+            args.extend(("--ro-bind", gtk_file, f"{HOME}/config/{gtk_dir}/settings.ini"))
+
+    if is_lantern:
+        lantern_dir = (_ensure_owned_subdir(profile.system / "lantern")
+                       if profile else _private_directory(work / "lantern-data"))
+        args.extend(("--dir", "/var/lib/lantern", "--bind", str(lantern_dir), "/var/lib/lantern"))
+    if is_nordvpn:
+        nord_dir = (_ensure_owned_subdir(profile.system / "nordvpn")
+                    if profile else _private_directory(work / "nordvpn-data"))
+        nord_data = _ensure_owned_subdir(nord_dir / "data")
+        _ensure_owned_subdir(nord_dir / "conf")
+        _seed_nordvpn_template(nord_data)
+        args.extend(("--dir", "/var/lib/nordvpn", "--bind", str(nord_dir), "/var/lib/nordvpn"))
+    if is_proton:
+        if not Path("/etc/Proton").is_dir():
+            raise DesktopError(
+                "Proton VPN requires /etc/Proton to exist on the system. "
+                "Start proton-vpn-daemon or create /etc/Proton first."
+            )
+        proton_dir = (_ensure_owned_subdir(profile.system / "proton")
+                      if profile else _private_directory(work / "proton-etc"))
+        args.extend(("--bind", str(proton_dir), "/etc/Proton"))
 
     if dep.wayland:
         args.extend(("--ro-bind", str(dep.wayland), f"{RUNTIME}/wayland"))
@@ -319,6 +562,7 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
         "XDG_STATE_HOME": f"{HOME}/state",
         "GTK_USE_PORTAL": "0",
         "NO_AT_BRIDGE": "1",
+        "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
         "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={SYSTEM_BUS}",
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path={SESSION_BUS}",
     }
@@ -433,8 +677,8 @@ def run_desktop(marker, command):
     for name in (signal.SIGTERM, signal.SIGINT):
         signal.signal(name, notify_stop)
 
-    def start(*args, stdin=subprocess.DEVNULL):
-        process = subprocess.Popen(args, stdin=stdin)
+    def start(*args, stdin=subprocess.DEVNULL, stdout=None, stderr=None):
+        process = subprocess.Popen(args, stdin=stdin, stdout=stdout, stderr=stderr)
         services.append(process)
         return process
 
@@ -487,6 +731,19 @@ def run_desktop(marker, command):
             _wait(lambda: Path("/var/run/lantern/lanternd.sock").is_socket(),
                   (lanternd,), lambda: stopped, "Private Lantern daemon", 10)
             print("Private Lantern daemon is ready.", flush=True)
+        if nordvpn_daemon := _nordvpn_daemon(command):
+            for directory in ("/var/lib/nordvpn/data", "/var/lib/nordvpn/conf", "/var/log/nordvpn", "/run/nordvpn"):
+                Path(directory).mkdir(mode=0o755, parents=True, exist_ok=True)
+            log_fd = os.open(
+                "/var/log/nordvpn/daemon.log",
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+            )
+            with os.fdopen(log_fd, "wb") as daemon_log:
+                nordvpnd = start(nordvpn_daemon, stdout=daemon_log, stderr=subprocess.STDOUT)
+            _wait(lambda: Path("/run/nordvpn/nordvpnd.sock").is_socket(),
+                  (nordvpnd,), lambda: stopped, "Private NordVPN daemon", 12)
+            print("Private NordVPN daemon is ready.", flush=True)
         app = subprocess.Popen(command, stdin=subprocess.DEVNULL)
         _publish_pid(work / "app-state", app.pid)
         while not stopped and app.poll() is None:

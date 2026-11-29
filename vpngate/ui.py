@@ -16,6 +16,10 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
 
 from .core import Config, Gateway, GatewayError, SingBoxMissingError, find_sing_box
 from .ingress import Upstream
+from .settings import (
+    SavedClient, Settings, load_settings, remove_saved_client,
+    sanitize_upstream, save_settings, upsert_saved_client,
+)
 from .validation import NATIVE_PACKAGE_WARNING, SandboxedPackageError, validate_native
 
 APP_ID = "io.github.vpndock.VpnDock"
@@ -26,6 +30,26 @@ ICON = Path(__file__).with_name("vpndock.png")
 def app_icon(size):
     pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(ICON), size, size, True)
     return Gtk.Image.new_from_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+
+
+def client_icon_widget(icon_name, size=18):
+    image = None
+    if icon_name:
+        path = Path(icon_name)
+        if path.is_file():
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), size, size, True)
+                image = Gtk.Image.new_from_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+            except GLib.Error:
+                image = None
+        else:
+            display = Gdk.Display.get_default()
+            if display is None or Gtk.IconTheme.get_for_display(display).has_icon(icon_name):
+                image = Gtk.Image.new_from_icon_name(icon_name)
+    if image is None:
+        image = Gtk.Image.new_from_icon_name("network-vpn-symbolic")
+    image.set_pixel_size(size)
+    return image
 
 
 def label(text, css_class=None, *, wrap=False):
@@ -114,6 +138,9 @@ class Window(Adw.ApplicationWindow):
         self._confirmation = None
         self._state = None
         self._ready_once = False
+        self._saved = load_settings()
+        self._saved_clients = self._saved.saved_clients
+        self._desktop_icons = None
         self.connect("close-request", self._close_requested)
 
         self.overlay = Adw.ToastOverlay()
@@ -153,6 +180,7 @@ class Window(Adw.ApplicationWindow):
 
         self.command = Gtk.Entry(placeholder_text="Executable path with arguments", hexpand=True)
         self.command.add_css_class("dock-code")
+        self.command.set_text(self._saved.command)
         self.command.connect("activate", self._toggle_gateway)
         self.browse = action_button("Browse", "document-open-symbolic")
         self.browse.connect("clicked", self._browse_executable)
@@ -160,17 +188,22 @@ class Window(Adw.ApplicationWindow):
         self.installed.connect("clicked", self._installed_apps)
         self.terminal = action_button("Terminal command…", "utilities-terminal-symbolic")
         self.terminal.connect("clicked", self._terminal_command)
+        self.saved_box = Gtk.FlowBox(
+            selection_mode=Gtk.SelectionMode.NONE, row_spacing=6, column_spacing=6, homogeneous=False,
+        )
         self.folder = Gtk.Entry(placeholder_text="Working folder (defaults to home)", hexpand=True)
-        self.interface = Gtk.Entry(text="auto", hexpand=True, max_length=15)
+        self.folder.set_text(self._saved.folder)
+        self.interface = Gtk.Entry(text=self._saved.interface, hexpand=True, max_length=15)
         self.interface.add_css_class("dock-code")
         self.port = Gtk.SpinButton.new_with_range(1024, 65535, 1)
-        self.port.set_value(1089)
+        self.port.set_value(self._saved.port)
         self.port.set_numeric(True)
         self.port.set_hexpand(True)
         interface_field = stack(label("VPN interface (optional)", "field-name"), self.interface, spacing=6)
         port_field = stack(label("Local port", "field-name"), self.port, spacing=6)
         self.upstream = Gtk.Entry(placeholder_text="socks5://127.0.0.1:8083", hexpand=True)
         self.upstream.add_css_class("dock-code")
+        self.upstream.set_text(self._saved.upstream)
         upstream_field = stack(
             label("Upstream SOCKS5 (optional)", "field-name"),
             self.upstream, label("Leave empty for direct access. A SOCKS5 uplink carries TCP and DNS.",
@@ -182,7 +215,7 @@ class Window(Adw.ApplicationWindow):
         compatibility.connect("clicked", self._compatibility)
         config = stack(
             row(client_title, compatibility, spacing=8), self.command,
-            row(self.installed, self.browse, self.terminal, spacing=8), self.folder,
+            row(self.installed, self.browse, self.terminal, spacing=8), self.saved_box, self.folder,
             row(interface_field, port_field, spacing=12), upstream_field, spacing=10,
         )
         self.config = config
@@ -197,6 +230,7 @@ class Window(Adw.ApplicationWindow):
         endpoints.add_css_class("dock-card")
         self.port.connect("value-changed", self._update_addresses)
         self._update_addresses()
+        self._rebuild_saved_clients()
 
         self.activity = Activity()
         self.activity_row = Adw.ExpanderRow(title="Activity log", subtitle="VPN and proxy messages")
@@ -219,7 +253,9 @@ class Window(Adw.ApplicationWindow):
         footer = row(Gtk.Box(hexpand=True), self.start_button)
         footer.add_css_class("dock-footer")
         self.overlay.set_child(stack(header, scroll, footer))
-        self._set_status("idle", "Idle", "Choose a VPN executable to start.")
+        initial_detail = ("VPN client selected. Start when ready."
+                          if self._saved.command else "Choose a VPN executable to start.")
+        self._set_status("idle", "Idle", initial_detail)
 
     def _endpoint_row(self, title, scheme):
         address = label("", "endpoint-address", wrap=True)
@@ -266,9 +302,114 @@ class Window(Adw.ApplicationWindow):
         dialog.set_close_response("close")
         dialog.present()
 
-    def _save_client(self, command, folder):
+    def _desktop_catalog(self):
+        if self._desktop_icons is None:
+            catalog = {}
+            for app in Gio.AppInfo.get_all():
+                if not isinstance(app, Gio.DesktopAppInfo):
+                    continue
+                raw = app.get_string("Exec") or ""
+                try:
+                    parts = shlex.split(raw)
+                except ValueError:
+                    continue
+                if not parts:
+                    continue
+                basename = Path(parts[0]).name
+                icon = app.get_string("Icon") or ""
+                if not icon and (gicon := app.get_icon()) is not None:
+                    icon = gicon.to_string() or ""
+                display = app.get_display_name() or ""
+                if basename and basename not in catalog:
+                    catalog[basename] = (display, icon)
+            self._desktop_icons = catalog
+        return self._desktop_icons
+
+    def _lookup_client_metadata(self, command):
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = command.split()
+        if not tokens:
+            return "", ""
+        basename = Path(tokens[0]).name
+        return self._desktop_catalog().get(basename, ("", ""))
+
+    def _rebuild_saved_clients(self):
+        while child := self.saved_box.get_first_child():
+            self.saved_box.remove(child)
+        self.saved_box.set_visible(bool(self._saved_clients))
+        active = self.command.get_text().strip()
+        for item in self._saved_clients:
+            pill = Gtk.Box(spacing=2)
+            pill.add_css_class("saved-vpn-pill")
+            if item.command.strip() == active:
+                pill.add_css_class("active")
+            select = Gtk.Button(has_frame=False)
+            select.add_css_class("saved-vpn-select")
+            select.set_tooltip_text(item.command)
+            select.set_child(row(client_icon_widget(item.icon, 18), label(item.name), spacing=6))
+            select.connect("clicked", self._select_saved_client, item)
+            remove = Gtk.Button.new_from_icon_name("window-close-symbolic")
+            remove.set_has_frame(False)
+            remove.add_css_class("saved-vpn-remove")
+            remove.set_tooltip_text(f"Remove {item.name}")
+            remove.connect("clicked", self._remove_saved_client, item.command)
+            pill.append(select)
+            pill.append(remove)
+            self.saved_box.append(pill)
+
+    def _select_saved_client(self, _, item):
+        self._save_client(item.command, item.folder, name=item.name, icon=item.icon)
+
+    def _remove_saved_client(self, _, command):
+        self._saved_clients = remove_saved_client(self._saved_clients, command)
+        self._rebuild_saved_clients()
+        self._persist_settings()
+
+    def _record_saved_client(self, command, folder, *, name=None, icon=None):
+        cleaned = command.strip()
+        if not cleaned:
+            return
+        entry_name = (name or "").strip()
+        entry_icon = (icon or "").strip()
+        if not entry_name or not entry_icon:
+            fallback_name, fallback_icon = self._lookup_client_metadata(cleaned)
+            if not entry_name and not any(c.command.strip() == cleaned for c in self._saved_clients):
+                entry_name = fallback_name
+            if not entry_icon:
+                entry_icon = fallback_icon
+        self._saved_clients = upsert_saved_client(
+            self._saved_clients,
+            SavedClient(name=entry_name, command=cleaned, folder=folder, icon=entry_icon),
+        )
+        self._rebuild_saved_clients()
+
+    def _persist_settings(self):
+        raw_upstream = self.upstream.get_text().strip()
+        sanitized_upstream = sanitize_upstream(raw_upstream)
+        upstream = self._saved.upstream if sanitized_upstream is None else sanitized_upstream
+        updated = Settings(
+            command=self.command.get_text().strip(),
+            folder=self.folder.get_text(),
+            interface=self.interface.get_text().strip() or "auto",
+            port=self.port.get_value_as_int(),
+            upstream=upstream,
+            saved_clients=self._saved_clients,
+        )
+        if updated != self._saved:
+            try:
+                save_settings(updated)
+            except (OSError, ValueError):
+                pass
+            else:
+                self._saved = updated
+
+    def _save_client(self, command, folder, *, name=None, icon=None):
         self.command.set_text(command)
         self.folder.set_text(folder)
+        self._record_saved_client(command, folder, name=name, icon=icon)
+        self._persist_settings()
         if self._state == "error":
             self._set_status("idle", "Idle", "VPN client selected. Start when ready.")
 
@@ -298,7 +439,11 @@ class Window(Adw.ApplicationWindow):
         except (GatewayError, ValueError, OSError) as error:
             self._set_status("error", "Cannot use this launcher", str(error))
         else:
-            self._save_client(command, directory)
+            name = app.get_display_name() or ""
+            icon = app.get_string("Icon") or ""
+            if not icon and (gicon := app.get_icon()) is not None:
+                icon = gicon.to_string() or ""
+            self._save_client(command, directory, name=name, icon=icon)
 
     def _browse_executable(self, *_):
         dialog = Gtk.FileChooserNative(
@@ -360,6 +505,11 @@ class Window(Adw.ApplicationWindow):
             for app in available:
                 if query in app.get_display_name().casefold():
                     item = Adw.ActionRow(title=GLib.markup_escape_text(app.get_display_name()), activatable=True)
+                    gicon = app.get_icon()
+                    icon = (Gtk.Image.new_from_gicon(gicon) if gicon is not None
+                            else Gtk.Image.new_from_icon_name("application-x-executable-symbolic"))
+                    icon.set_pixel_size(24)
+                    item.add_prefix(icon)
                     item.connect("activated", choose, app)
                     listing.append(item)
 
@@ -408,6 +558,8 @@ class Window(Adw.ApplicationWindow):
         except (GatewayError, ValueError, OSError) as error:
             self._set_status("error", "Check settings", str(error))
             return
+        self._record_saved_client(command, config.directory)
+        self._persist_settings()
         self._ready_once = False
         waiting = ("Waiting for a VPN interface or a client-owned local proxy." if config.interface == "auto"
                    else f"Waiting for the VPN to bring up {config.interface}.")
@@ -491,6 +643,7 @@ class Window(Adw.ApplicationWindow):
 
     def _close_requested(self, *_):
         if self._stop is None:
+            self._persist_settings()
             return False
         if self._closing or self._stop.is_set():
             self._closing = True
@@ -519,6 +672,7 @@ class Window(Adw.ApplicationWindow):
         return True
 
     def shutdown(self):
+        self._persist_settings()
         if self._stop is None:
             self.destroy()
         else:

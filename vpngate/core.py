@@ -422,7 +422,9 @@ class Gateway:
         raise InterruptedError("Stopped.")
 
     def _start_client(self, args, stop):
-        from .desktop import DesktopError, HOME, desktop_keyring, desktop_mounts
+        from .desktop import (
+            DesktopError, HOME, desktop_keyring, desktop_mounts, desktop_profile, ensure_desktop_icon_alias,
+        )
 
         uid = subordinate_id(self.tools["getsubids"])
         gid = subordinate_id(self.tools["getsubids"], group=True)
@@ -445,10 +447,12 @@ class Gateway:
             folder = self.config.working_directory() if self.config.directory else HOME
             try:
                 keyring = self.files.enter_context(desktop_keyring(args[0]))
+                profile = self.files.enter_context(desktop_profile(args[0]))
+                ensure_desktop_icon_alias(args[0])
                 mounts = desktop_mounts(self.desktop_work, RESOLVER,
                                         CHAIN_UPLINK if self.config.upstream else UPLINK,
                                         working_directory=self.config.directory or None, executable=args[0],
-                                        keyring=keyring)
+                                        keyring=keyring, profile=profile)
                 if keyring is not None:
                     stdin = keyring.unlock_pipe()
             except DesktopError as error:
