@@ -12,7 +12,7 @@ install -d "$staging/$name"/{vpngate,tests,packaging/portable}
 cp -- "$root"/{LICENSE,README.md,THIRD-PARTY-NOTICES,run-vpndock} "$staging/$name/"
 cp -- "$root"/vpngate/*.py "$root"/vpngate/{style.css,vpndock.png} "$staging/$name/vpngate/"
 cp -- "$root"/tests/*.py "$staging/$name/tests/"
-cp -- "$root"/packaging/{make-release.sh,make-portable.sh,register-desktop.sh} "$staging/$name/packaging/"
+cp -- "$root"/packaging/{make-release.sh,make-portable.sh,make-packages.py,register-desktop.sh} "$staging/$name/packaging/"
 cp -- "$root/packaging/portable/launcher.go" "$staging/$name/packaging/portable/"
 tar -C "$staging" -czf "$output/$name.tar.gz" "$name"
 (cd -- "$output" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")

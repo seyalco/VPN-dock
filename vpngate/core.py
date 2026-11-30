@@ -68,14 +68,17 @@ class Config:
         folder = self.working_directory()
         name = os.path.expanduser(args[0]) if args else ""
         executable = shutil.which(str(folder / name) if "/" in name else name) if name else None
-        from .validation import validate_native
+        from .validation import flatpak_target, validate_native
 
         validate_native(args, executable=executable, directory=folder)
         if not executable:
             raise GatewayError("Choose an executable native VPN client.")
         if Path(executable).name in {"sudo", "pkexec", "systemctl", "xdg-open"}:
             raise GatewayError("Choose the VPN executable itself.")
-        return [os.path.abspath(executable), *args[1:]]
+        resolved = [os.path.abspath(executable), *args[1:]]
+        if flatpak_target(resolved) is not None and self.interface != "auto":
+            raise GatewayError("Flatpak apps only support local-proxy mode in VPN Dock. Set VPN interface to auto.")
+        return resolved
 
 
 def remove_owned_socket(path, device, inode):
@@ -290,6 +293,7 @@ class Gateway:
         self.readers = {}
         self.serving = False
         self.vpn_interface = None
+        self._holder = None
         self.proxy = None
         self.relay = None
         self.relay_inode = None
@@ -423,26 +427,133 @@ class Gateway:
             stop.wait(0.25)
         raise InterruptedError("Stopped.")
 
-    def _start_client(self, args, stop):
-        from .desktop import (
-            DesktopError, HOME, desktop_keyring, desktop_mounts, desktop_profile, ensure_desktop_icon_alias,
-        )
-
+    def _start_user_namespace(self, stop, *, include_net=False):
         uid = subordinate_id(self.tools["getsubids"])
         gid = subordinate_id(self.tools["getsubids"], group=True)
-        holder = self._spawn("User namespace", [self.tools["unshare"], "--map-root-user",
-                             f"--map-users={PROXY_ID}:{uid}:1", f"--map-groups={PROXY_ID}:{gid}:1",
-                             "--", "/usr/bin/sleep", "infinity"])
+        host_net = os.stat("/proc/self/ns/net").st_ino
+        command = [
+            self.tools["unshare"], "--map-root-user",
+            f"--map-users={PROXY_ID}:{uid}:1", f"--map-groups={PROXY_ID}:{gid}:1",
+            *(["--net"] if include_net else []), "--", "/usr/bin/sleep", "infinity",
+        ]
+        holder = self._spawn("User namespace", command)
+        self._holder = holder
 
         def mappings_ready():
             if holder.poll() is not None:
                 raise GatewayError("Could not configure the rootless user namespace. Check subordinate UID/GID support.")
-            return all((PROXY_ID, value, 1) in [tuple(map(int, line.split())) for line in
-                       Path(f"/proc/{holder.pid}/{kind}_map").read_text().splitlines()]
-                       for kind, value in (("uid", uid), ("gid", gid)))
+            maps_ok = all(
+                (PROXY_ID, value, 1) in [
+                    tuple(map(int, line.split()))
+                    for line in Path(f"/proc/{holder.pid}/{kind}_map").read_text().splitlines()
+                ]
+                for kind, value in (("uid", uid), ("gid", gid))
+            )
+            if not maps_ok:
+                return False
+            if include_net:
+                return os.stat(f"/proc/{holder.pid}/ns/net").st_ino != host_net
+            return True
 
         self._wait(mappings_ready, stop, 5, "Could not initialize the isolated proxy identity.")
         user = self.files.enter_context(open(f"/proc/{holder.pid}/ns/user", "rb")).fileno()
+        if include_net:
+            net = self.files.enter_context(open(f"/proc/{holder.pid}/ns/net", "rb")).fileno()
+            if os.fstat(net).st_ino == host_net:
+                raise GatewayError("Refused to start the VPN in the host network.")
+            return holder, user, net
+        return holder, user
+
+    def _start_flatpak_client(self, args, flatpak, stop):
+        from .validation import private_flatpak_args, running_flatpak
+
+        if self.config.interface != "auto":
+            raise GatewayError("Flatpak apps only support local-proxy mode in VPN Dock. Set VPN interface to auto.")
+        executable, app_id, app_index = flatpak
+        if running_flatpak(executable, app_id):
+            raise GatewayError(f"{app_id} is already running. Close its other windows and retry.")
+        launch_args, direct = private_flatpak_args(args, app_id, app_index)
+        self.output("VPN Dock", f"Starting Flatpak {app_id} in local-proxy mode inside the private network.")
+        if direct:
+            self.output("VPN Dock", "Launching the Flatpak executable directly instead of delegating over D-Bus.")
+
+        holder, user, net = self._start_user_namespace(stop, include_net=True)
+        self.namespace_fds = (user, net)
+        self.client_pid = holder.pid
+        self._network(self.tools["ip"], "link", "set", "lo", "up")
+
+        (self.desktop_work / "resolv.conf").write_text(f"nameserver {RESOLVER}\noptions timeout:3 attempts:2\n")
+        nss = Path("/etc/nsswitch.conf")
+        if nss.is_file():
+            config = re.sub(r"(?m)^[ \t]*hosts[ \t]*:.*$", "", nss.read_text(errors="replace"))
+        else:
+            config = ""
+        (self.desktop_work / "nsswitch.conf").write_text(config + "\nhosts: files dns\n")
+        (self.desktop_work / "app-state").mkdir(mode=0o700, exist_ok=True)
+
+        read_fd, write_fd = os.pipe()
+        try:
+            command = [
+                *self._enter(), self.tools["bwrap"], "--unshare-user", "--unshare-pid",
+                "--uid", str(os.getuid()), "--gid", str(os.getgid()), "--cap-drop", "ALL",
+                "--die-with-parent", "--info-fd", str(write_fd),
+                "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
+            ]
+            for directory in dict.fromkeys(
+                Path(path).resolve()
+                for path in ("/run/systemd/resolve", "/run/nscd", "/var/run/nscd", "/run/dbus")
+            ):
+                if directory.is_dir():
+                    command.extend(("--tmpfs", str(directory)))
+            command.extend((
+                "--unsetenv", "DBUS_SYSTEM_BUS_ADDRESS",
+                "--unsetenv", "DBUS_SESSION_BUS_ADDRESS",
+                "--ro-bind", str(self.desktop_work / "resolv.conf"), str(Path("/etc/resolv.conf").resolve()),
+            ))
+            if nss.exists():
+                command.extend(("--ro-bind", str(self.desktop_work / "nsswitch.conf"), str(nss.resolve())))
+            runtime = os.environ.get("XDG_RUNTIME_DIR")
+            if runtime:
+                bus = Path(runtime) / "bus"
+                if bus.is_socket():
+                    command.extend(("--ro-bind", "/dev/null", str(bus)))
+            command.extend((
+                "--chdir", str(self.config.working_directory()), "--",
+                sys.executable, str(ROOT / "flatpak_runner.py"),
+                str(self.desktop_work / "uplink-ready"),
+                str(self.desktop_work / "app-state" / "app.pid"),
+                *launch_args,
+            ))
+            self.client = self._spawn("VPN", command, fds=(*self.namespace_fds, write_fd))
+        except BaseException:
+            os.close(read_fd)
+            raise
+        finally:
+            os.close(write_fd)
+
+        try:
+            data = bytearray()
+            sandbox_pid = self._wait(lambda: self._namespace(read_fd, data), stop, 8,
+                                     "Could not start the Flatpak sandbox inside the private network.")
+        finally:
+            os.close(read_fd)
+        self.desktop_fds = tuple(
+            self.files.enter_context(open(f"/proc/{sandbox_pid}/ns/{name}", "rb")).fileno()
+            for name in ("mnt", "pid")
+        )
+
+    def _start_client(self, args, stop):
+        from .validation import flatpak_target
+
+        if flatpak := flatpak_target(args):
+            self._start_flatpak_client(args, flatpak, stop)
+            return
+
+        from .desktop import (
+            DesktopError, HOME, desktop_keyring, desktop_mounts, desktop_profile, ensure_desktop_icon_alias,
+        )
+
+        _holder, user = self._start_user_namespace(stop)
         read_fd, write_fd = os.pipe()
         stdin = subprocess.DEVNULL
         try:
@@ -583,6 +694,8 @@ class Gateway:
         return candidates[0] if len(candidates) == 1 else None
 
     def _require_alive(self):
+        if self._holder is not None and self._holder.poll() is not None:
+            raise GatewayError("The private namespace stopped.")
         if self.client.poll() is not None:
             raise GatewayError("The VPN client exited. See its output for details.")
         if any(process.poll() is not None for process in self.uplink_processes):

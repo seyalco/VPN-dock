@@ -59,15 +59,18 @@ def listeners(marker, ss):
         fields = line.split(maxsplit=5)
         if len(fields) != 6:
             continue
-        host, _, port = fields[3].rpartition(":")
+        raw_host, _, port = fields[3].rpartition(":")
+        host = "0.0.0.0" if raw_host == "*" else raw_host
         inode = re.search(r"\bino:(\d+)", fields[5])
         owners = {int(pid) for pid in re.findall(r"\bpid=(\d+),fd=", fields[5])}
         try:
-            valid = ipaddress.IPv4Address(host).is_loopback and 1 <= int(port) <= 65535
+            addr = ipaddress.IPv4Address(host)
+            valid = (addr.is_loopback or addr.is_unspecified) and 1 <= int(port) <= 65535
         except ValueError:
             continue
         if valid and inode and owners and all(owned_by_app(pid, root) for pid in owners):
-            found.add((host, int(port), int(inode[1])))
+            normalized_host = "127.0.0.1" if addr.is_unspecified else str(addr)
+            found.add((normalized_host, int(port), int(inode[1])))
     return sorted(found)
 
 
@@ -120,12 +123,15 @@ def _http(address):
 
 
 def _advertised(marker):
+    profile = Path(marker).parents[1] / "desktop/dconf-profile"
+    if not profile.is_file():
+        return set()
     environment = {
         "PATH": "/usr/bin:/bin",
         "HOME": "/run/vpndock/home",
         "XDG_RUNTIME_DIR": "/run/vpndock",
         "XDG_CONFIG_HOME": "/run/vpndock/home/config",
-        "DCONF_PROFILE": str(Path(marker).parents[1] / "desktop/dconf-profile"),
+        "DCONF_PROFILE": str(profile),
         "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/vpndock/bus",
         "GSETTINGS_BACKEND": "dconf",
     }

@@ -438,7 +438,7 @@ class DesktopSupportTest(unittest.TestCase):
                 core.Config(command="/bin/true", interface=iface, port=1089).argv()
 
     def test_version_and_help_sections_cover_clients_and_protocols(self):
-        self.assertEqual(__version__, "0.8.0")
+        self.assertEqual(__version__, "0.9.0")
         self.assertGreaterEqual(len(ui.HELP_SECTIONS), 4)
         rendered = "\n".join(
             f"{title}\n" + "\n".join(f"{lead}: {detail}" for lead, detail in items)
@@ -450,6 +450,7 @@ class DesktopSupportTest(unittest.TestCase):
             "Use Proton VPN protocols",
             "Lantern",
             "NordVPN",
+            "Carburetor",
             "Flatpak",
             "~/.config/vpndock/",
         ):

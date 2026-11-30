@@ -21,7 +21,7 @@ from .settings import (
     SavedClient, Settings, load_settings, remove_saved_client,
     sanitize_upstream, save_settings, upsert_saved_client,
 )
-from .validation import SandboxedPackageError, validate_native
+from .validation import SandboxedPackageError, flatpak_target, validate_native
 
 APP_ID = "io.github.vpndock.VpnDock"
 STYLE = Path(__file__).with_name("style.css")
@@ -54,12 +54,14 @@ HELP_SECTIONS = (
     (
         "Supported clients & protocols",
         (
-            ("Compatible clients",
+            ("Compatible native clients",
              "Native Linux .rpm / .deb or standalone Wayland and CLI clients that create a TUN/WireGuard interface, use NetworkManager, or open a local proxy — including Proton VPN, Lantern, NordVPN, OpenVPN, and WireGuard."),
             ("Proton VPN over an upstream SOCKS5 proxy",
              "In Proton VPN Settings → Connection, enable \"Use Proton VPN protocols\" (Smart, WireGuard TCP, or Stealth) or choose OpenVPN (TCP). Plain WireGuard (UDP) and OpenVPN (UDP) only work in direct mode (Upstream SOCKS5 empty)."),
+            ("Flatpak local-proxy apps",
+             "Standard Flatpak apps that expose a local SOCKS5 or HTTP proxy (such as Carburetor / Tor) work when VPN interface is set to auto. Flatpak apps cannot create TUN/WireGuard interfaces or use NetworkManager because Flatpak's sandbox removes those privileges."),
             ("Unsupported packages",
-             "Flatpak, Snap, browser extensions, and X11-only GUI apps are blocked because they cannot safely run inside VPN Dock's isolated namespace."),
+             "Snap packages, portal wrappers (flatpak-spawn), browser extensions, and X11-only GUI apps are blocked because they cannot safely run inside VPN Dock's isolated namespace."),
         ),
     ),
     (
@@ -421,13 +423,20 @@ class Window(Adw.ApplicationWindow):
                     continue
                 if not parts:
                     continue
-                basename = Path(parts[0]).name
                 icon = app.get_string("Icon") or ""
                 if not icon and (gicon := app.get_icon()) is not None:
                     icon = gicon.to_string() or ""
                 display = app.get_display_name() or ""
-                if basename and basename not in catalog:
-                    catalog[basename] = (display, icon)
+                try:
+                    flatpak = flatpak_target(parts)
+                except ValueError:
+                    flatpak = None
+                if flatpak is not None:
+                    catalog.setdefault(flatpak[1], (display, icon))
+                else:
+                    basename = Path(parts[0]).name
+                    if basename and basename not in catalog:
+                        catalog[basename] = (display, icon)
             self._desktop_icons = catalog
         return self._desktop_icons
 
@@ -438,8 +447,12 @@ class Window(Adw.ApplicationWindow):
             tokens = command.split()
         if not tokens:
             return "", ""
-        basename = Path(tokens[0]).name
-        return self._desktop_catalog().get(basename, ("", ""))
+        try:
+            flatpak = flatpak_target(tokens)
+        except ValueError:
+            flatpak = None
+        key = flatpak[1] if flatpak is not None else Path(tokens[0]).name
+        return self._desktop_catalog().get(key, ("", ""))
 
     def _rebuild_saved_clients(self):
         while child := self.saved_box.get_first_child():
@@ -514,6 +527,13 @@ class Window(Adw.ApplicationWindow):
     def _save_client(self, command, folder, *, name=None, icon=None):
         self.command.set_text(command)
         self.folder.set_text(folder)
+        try:
+            tokens = shlex.split(command)
+            is_flatpak = flatpak_target(tokens) is not None
+        except ValueError:
+            is_flatpak = False
+        if is_flatpak and self.interface.get_text().strip() != "auto":
+            self.interface.set_text("auto")
         self._record_saved_client(command, folder, name=name, icon=icon)
         self._persist_settings()
         if self._state == "error":

@@ -1,126 +1,139 @@
+<div align="center">
+
 # VPN Dock
 
-VPN Dock runs a trusted Linux VPN client in private user, network, mount and PID
-namespaces with a private NetworkManager and system and session D-Bus. It exposes
-the selected VPN path as SOCKS5 and HTTP CONNECT on `127.0.0.1`.
+**Run Linux VPN clients inside an isolated box and extract clean local `SOCKS5` & `HTTP` proxies — without touching your host routes.**
 
-## Use the application
+[![Linux](https://img.shields.io/badge/Platform-Linux%20x86__64-2ea44f?style=flat-square&logo=linux&logoColor=white)](https://github.com/seyalco/VPN-dock/releases)
+[![Release](https://img.shields.io/github/v/release/seyalco/VPN-dock?style=flat-square&label=Latest%20Release)](https://github.com/seyalco/VPN-dock/releases/latest)
+[![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
 
-1. Open the Linux x86-64 portable executable or run `./run-vpndock` from source.
-2. Select the client with **Installed apps**, **Browse**, or **Terminal
-   command…**. Terminal commands can take arguments and a working folder.
-3. Leave **Upstream SOCKS5** empty for direct access or enter Proxy A, for example
-   `socks5://127.0.0.3:2080`. A configured SOCKS5 uplink carries IPv4 TCP and DNS.
-4. Select **Start** and connect in the VPN client. After **Ready**, set the
-   downstream app to `socks5://127.0.0.1:1089` or `http://127.0.0.1:1089`.
-   Substitute your chosen local port.
-5. **Stop** ends the private session. When a selected tunnel route or local
-   listener disappears, VPN Dock stops forwarding and checks for a new path.
+</div>
 
-Both output protocols share one local port and carry IPv4 TCP. SOCKS5 declines
-UDP ASSOCIATE. Local processes on the host can use the listener.
+<p align="center">
+  <img src="https://github.com/seyalco/VPN-dock/releases/download/media/vpndock-main.png" alt="VPN Dock main window showing Ready state and saved VPN clients" width="660" />
+</p>
 
-The Linux x86-64 release executable includes sing-box 1.14.4. The desktop and
-Linux dependencies below still apply. Mark the downloaded file as runnable
-if needed and launch it directly.
+VPN Dock isolates a VPN application (native GUI, CLI, or Flatpak local-proxy app) inside private Linux namespaces with its own NetworkManager, D-Bus, and firewall kill switch, then gives you a single local endpoint on `127.0.0.1` (default port `1089`) for browsers, terminals, or per-app routing with [Tundock](https://github.com/seyalco/TUN-dock).
 
-```sh
-chmod +x VPN-Dock-0.8.0-linux-x86_64
-./VPN-Dock-0.8.0-linux-x86_64
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+    Client["VPN Client<br/>(Proton VPN · Lantern ·<br/>Carburetor Flatpak · OpenVPN)"] --> Box["Private VPN Dock Box<br/>(Isolated Net · Mount · NM · D-Bus)"]
+    Upstream["Optional Upstream<br/>SOCKS5 Proxy"] -.->|"TCP + DoH DNS"| Box
+    Box --> Exit["VPN TUN / WG<br/>or Client Local Proxy"]
+    Exit --> KillSwitch["Fail-Closed nftables<br/>Kill Switch"]
+    KillSwitch --> Bridge["Host Loopback Proxy<br/>socks5://127.0.0.1:1089<br/>http://127.0.0.1:1089"]
+    Bridge --> Apps["Selected Browser / App /<br/>Tundock"]
 ```
 
-From the extracted source package, run
-`./packaging/register-desktop.sh /absolute/path/to/VPN-Dock` to register the
-executable and its icon in your application menu. Keep the executable at a
-stable path. VPN Dock follows the desktop’s light or dark appearance setting.
+---
 
-## Compatibility and requirements
+## Download & Install
 
-Select an executable from an installed native `.rpm` or `.deb` package,
-commonly under `/usr/bin` or `/opt`, or choose a standalone Linux executable.
-The built-in **Help** window (**Help** / **Compatibility**) explains how VPN
-Dock works and lists supported setups. Flatpak, Snap, browser extensions and
-X11-only GUI clients are unsupported. Native **Proton VPN** (`protonvpn-app`),
-**Lantern**, **NordVPN**, **OpenVPN**, and **WireGuard** clients are supported.
-Use a TCP-based VPN transport through a TCP-only upstream SOCKS5 proxy — for
-example, in Proton VPN enable **"Use Proton VPN protocols"** (*Smart*,
-*WireGuard TCP*, or *Stealth*) or choose **OpenVPN (TCP)**, while leaving
-Upstream SOCKS5 empty for UDP-only *WireGuard* / *OpenVPN (UDP)*.
+Grab the package for your system from the [**Releases page**](https://github.com/seyalco/VPN-dock/releases/latest) (all packages already bundle `sing-box` `1.14.4`):
 
-A native Wayland client can use the private NetworkManager, an IPv4 route
-through a TUN, TAP or WireGuard interface, or an application-owned IPv4
-loopback SOCKS5 or HTTP CONNECT listener. Compatible CLI clients work without
-a display. Clients with companion daemons can use a foreground launch script
-that starts both programs inside the private session.
+| Distribution | File to download | Install & run |
+| :--- | :--- | :--- |
+| **Debian / Ubuntu / Linux Mint** | `vpndock_0.9.0-1_amd64.deb` | `sudo apt install ./vpndock_0.9.0-1_amd64.deb` *(adds to app menu)* |
+| **Fedora / RHEL / openSUSE** | `vpndock-0.9.0-1.x86_64.rpm` | `sudo dnf install ./vpndock-0.9.0-1.x86_64.rpm` *(adds to app menu)* |
+| **Any Linux x86-64 (Portable)** | `VPN-Dock-0.9.0-linux-x86_64` | `chmod +x VPN-Dock-0.9.0-linux-x86_64 && ./VPN-Dock-0.9.0-linux-x86_64` |
 
-Install `gnome-keyring` for applications that use Secret Service. VPN Dock
-starts and unlocks a separate keyring for each selected executable. Its data
-and generated unlock record are stored in owner-only directories under
-`${XDG_CONFIG_HOME:-$HOME/.config}/vpndock/keyrings`. The application sees its
-private store. The unlock record is supplied to the daemon through a pipe.
-GSettings uses a private dconf writer and user profile when dconf is installed.
-Each client keeps its own isolated user and daemon state directories under
-`${XDG_CONFIG_HOME:-$HOME/.config}/vpndock/profiles` so onboarding and
-sessions persist across runs, while non-secret UI preferences (including the
-last upstream SOCKS5 address and saved VPN shortcuts) are stored in
-`${XDG_CONFIG_HOME:-$HOME/.config}/vpndock/settings.json`.
+---
 
-## Network boundaries
+## Quick Start
 
-- Direct mode uses pasta's user-space network translation. SOCKS5 upstream
-  mode uses a private TUN and a Unix-socket relay to A. Bootstrap DNS uses
-  DNS-over-HTTPS through A. Use direct mode for UDP-only VPN transports.
-- The downstream proxy has its own delegated Linux UID. Private nftables
-  permits IPv4 TCP through the selected VPN interface or to the exact client
-  loopback endpoint, plus replies to the local relay. It blocks fallback to
-  both base interfaces. Interface mode also binds destination traffic and
-  DoH to the selected VPN interface.
-- Keep **VPN interface** on `auto` to detect local proxies. VPN Dock first
-  checks the normal IPv4 route for a tunnel. It then checks verified listeners
-  owned by the application before trying an interface-bound policy route.
-  If multiple supported listeners are present, a matching private GSettings
-  proxy setting can identify the intended one. Local SOCKS5 and HTTP CONNECT
-  detection expects no authentication. HTTP detection uses a loopback CONNECT
-  challenge.
-- **Ready** identifies a usable forwarding path. In local-proxy mode the
-  client controls its own connection and traffic policy, including what it
-  does while disconnected. Check public exit from a downstream app.
-- The selected client's network privileges apply inside its private
-  namespaces. Use trusted executables.
+1. **Choose a VPN client** — Pick an app via **Installed apps**, **Browse**, or **Terminal command…**. Recent selections stay pinned as quick-select pills.
+2. **Optional upstream proxy** — Leave **Upstream SOCKS5** empty for direct internet access, or enter an existing proxy such as `socks5://127.0.0.3:2080` to chain your VPN through it.
+3. **Start & connect** — Click **Start**, then sign in and connect inside the VPN window that opens. Leave **VPN interface** on `auto` for automatic detection.
+4. **Use the local proxy** — Once status shows **Ready**, point your browser, app, or [Tundock](https://github.com/seyalco/TUN-dock) to `socks5://127.0.0.1:1089` or `http://127.0.0.1:1089`. Both protocols share the same port (`IPv4 TCP`).
 
-## Dependencies and verification
+### Client Tips & Compatibility
 
-Linux needs enabled unprivileged user namespaces and delegated UID and GID
-ranges for the desktop user. On Fedora the runtime uses Python 3, PyGObject,
-GTK 4, libadwaita, NetworkManager, dbus-daemon, bubblewrap, util-linux,
-shadow-utils-subid, iproute, nftables, passt/pasta, socat and `/dev/net/tun`.
-Use dconf and GNOME Keyring for private desktop settings and Secret Service.
+- **Proton VPN (`protonvpn-app`)**: Fully supported via native `.rpm` / `.deb`. When chaining behind an **Upstream SOCKS5** proxy (TCP-only), open Proton VPN **Settings → Connection** and enable **"Use Proton VPN protocols"** (*Smart*, *WireGuard TCP*, or *Stealth*) or choose **OpenVPN (TCP)**. Leave Upstream SOCKS5 empty for UDP-only *WireGuard (UDP)* or *OpenVPN (UDP)*.
+- **Lantern, NordVPN, OpenVPN, WireGuard**: Supported via native `.rpm` / `.deb` or standalone Linux binaries.
+- **Flatpak apps (such as Carburetor / Tor)**: Flatpak apps that expose a local `SOCKS5` or `HTTP CONNECT` proxy run cleanly inside VPN Dock's private network when **VPN interface** is `auto`. Flatpak apps cannot create `TUN`/`WireGuard` interfaces because Flatpak's sandbox strips `CAP_NET_ADMIN` — use a native package for TUN-based VPNs.
+- **Unsupported**: Snap packages, portal launchers (`flatpak-spawn`), browser extensions, and X11-only GUI apps.
 
-For source runs, install sing-box 1.14 or later using the [upstream package instructions](https://sing-box.sagernet.org/installation/package-manager/) or extract the executable for your architecture from an [official sing-box release](https://github.com/SagerNet/sing-box/releases). From the extracted directory, use `install -Dm755 ./sing-box "$HOME/.local/bin/sing-box"`.
+<details>
+<summary><strong>Screenshot: Built-in Help & Compatibility guide</strong></summary>
 
-The published portable uses its embedded copy. Source runs and portable builds without an embedded engine check the following locations in order.
+<p align="center">
+  <img src="https://github.com/seyalco/VPN-dock/releases/download/media/vpndock-help.png" alt="VPN Dock built-in Help dialog" width="540" />
+</p>
 
-1. The explicit `VPNDOCK_SING_BOX` override, when set.
-2. `bin/sing-box` beside the launcher, followed by `sing-box` in the same directory. For a source run, these paths are relative to the checkout.
-3. `${XDG_DATA_HOME:-$HOME/.local/share}/vpndock/bin/sing-box`, then `~/.local/bin/sing-box`.
-4. `sing-box` on `$PATH`.
+</details>
 
-Run `./run-vpndock --check-runtime` to check the setup.
+---
+
+## Technical Details & Developing
+
+<details>
+<summary><strong>Profiles, Keyring & Desktop Integration</strong></summary>
+
+- **Portable menu shortcut**: From a source checkout, run `./packaging/register-desktop.sh /absolute/path/to/VPN-Dock` to add the portable executable and its icon to your application menu. Keep the binary at a stable path.
+- **Isolated keyring (`gnome-keyring`)**: When installed, VPN Dock initializes and unlocks a separate Secret Service store per executable under `${XDG_CONFIG_HOME:-$HOME/.config}/vpndock/keyrings`.
+- **Client profiles & settings**: Each client keeps isolated user/daemon state in `${XDG_CONFIG_HOME:-$HOME/.config}/vpndock/profiles`. UI preferences and saved client shortcuts (without proxy credentials) live in `${XDG_CONFIG_HOME:-$HOME/.config}/vpndock/settings.json`.
+
+</details>
+
+<details>
+<summary><strong>Network Isolation & Kill Switch Architecture</strong></summary>
+
+- **Direct uplink**: Uses `pasta` user-space networking (`vpngate0`) in the private namespace.
+- **SOCKS5 upstream mode**: Creates a private `TUN` (`vpd-ingress`) backed by a Unix-socket relay to the upstream SOCKS5 proxy, with DNS-over-HTTPS bootstrap queries sent through the upstream proxy.
+- **Native VPN vs. Flatpak local-proxy**: Native VPN clients run in private user/mount/PID namespaces with a staged private NetworkManager and D-Bus. Standard `flatpak run` entries run nested inside the private network namespace with `--share=network` and `PR_SET_CHILD_SUBREAPER` so their local `SOCKS5` / `HTTP CONNECT` listeners are detected reliably while keeping the host network isolated.
+- **Fail-closed `nftables` kill switch (`vpndock_egress`)**: The outbound proxy runs under a delegated subordinate Linux UID (`PROXY_ID = 1`). Private `nftables` permits IPv4 TCP traffic *only* through the verified VPN interface or exact client-owned loopback proxy, plus replies to the local bridge. Any disconnect immediately drops traffic instead of falling back to the base host network.
+- **Trust model**: The selected client's own network operations happen inside the private namespaces, but native/Flatpak clients should still be trusted executables.
+
+</details>
+
+<details>
+<summary><strong>Host Dependencies, Source Runs & Tests</strong></summary>
+
+Linux requires unprivileged user namespaces and configured subordinate UID/GID ranges (`getsubids`). On Fedora / Ubuntu, system packages provide:
+
+- Python 3.10+, PyGObject, GTK 4, libadwaita, GdkPixbuf
+- `NetworkManager`, `dbus-daemon`, `bubblewrap`, `util-linux`, `iproute`/`iproute2`, `nftables`, `passt`/`pasta`, `socat`, `shadow-utils-subid`/`uidmap`, `/dev/net/tun`
+- Optional: `gnome-keyring`, `dconf`
+
+For running directly from source (`./run-vpndock`), install `sing-box` 1.14+ via [upstream packages](https://sing-box.sagernet.org/installation/package-manager/) or [official releases](https://github.com/SagerNet/sing-box/releases) to `~/.local/bin/sing-box`. Engine search order:
+
+1. `VPNDOCK_SING_BOX` environment variable
+2. `bin/sing-box` or `sing-box` next to the launcher / checkout
+3. `${XDG_DATA_HOME:-$HOME/.local/share}/vpndock/bin/sing-box`, then `~/.local/bin/sing-box`
+4. `sing-box` on `$PATH`
+
+Check runtime readiness, run unit/integration tests, and build packages locally:
 
 ```sh
+./run-vpndock --check-runtime
+/usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
 VPNDOCK_SING_BOX=/path/to/sing-box /usr/bin/python3 tests/integration.py
-./packaging/make-portable.sh /tmp/VPN-Dock-0.8.0-linux-x86_64
-./packaging/make-release.sh /tmp
+
+# Build single-file portable + .deb + .rpm
+./packaging/make-portable.sh --engine /path/to/sing-box --engine-license /path/to/LICENSE \
+  --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 /tmp/VPN-Dock-0.9.0-linux-x86_64
+/usr/bin/python3 packaging/make-packages.py --engine /path/to/sing-box --engine-license /path/to/LICENSE \
+  --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 --output-dir /tmp
 ```
 
-The example above builds a portable that uses an external engine. To include your own engine, pass `--engine FILE --engine-license FILE --engine-source HTTPS_URL` before the output path. The builder writes a companion SHA-256 file.
+</details>
 
-The Linux test exercises direct mode and a controlled SOCKS5 A, a real TUN and
-client-owned HTTP and SOCKS listeners, both downstream protocols, kernel
-fallback blocking, and reconnect. It checks that the host IPv4 route table
-stays the same. To test Tundock as a downstream consumer, set
-`VPNDOCK_TEST_TUNDOCK_SOURCE=/path/to/tundock`.
+---
+
+## راهنمای سریع
+
+۱. بستهٔ `.rpm` (فدورا)، `.deb` (اوبونتو/دبیان) یا نسخهٔ قابل‌حمل را از [صفحهٔ Release](https://github.com/seyalco/VPN-dock/releases/latest) نصب یا اجرا کنید.
+۲. با **Installed apps** یا **Browse** برنامهٔ VPN خود را انتخاب کنید (مثل **Proton VPN**، **Lantern** یا نسخهٔ فلت‌پک **Carburetor**).
+۳. در صورت نیاز آدرس پروکسی بالادست را در **Upstream SOCKS5** وارد کنید (مثلاً `socks5://127.0.0.3:2080`) وگرنه خالی بگذارید؛ برای **Proton VPN** روی پروکسی بالادست، در تنظیمات خود Proton گزینهٔ **Use Proton VPN protocols** را فعال کنید.
+۴. **Start** را بزنید، داخل VPN متصل شوید و پس از **Ready** شدن، آدرس `socks5://127.0.0.1:1089` یا `http://127.0.0.1:1089` را در مرورگر یا **Tundock** استفاده کنید.
+
+---
 
 ## License
 
-VPN Dock is licensed under GPL-3.0-or-later. The portable includes sing-box by SagerNet, licensed under GPL-3.0-or-later with the additional terms in its upstream license notice. Run the portable with `--portable-notices` to see the licenses and link to the matching engine source. [VPN Dock license](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES) · [Release downloads and corresponding source](https://github.com/seyalco/VPN-dock/releases)
+VPN Dock is licensed under [GPL-3.0-or-later](LICENSE). Portable and binary packages bundle `sing-box` by SagerNet under GPL-3.0-or-later with upstream additional terms — run with `--portable-notices` to view full license notices and matching engine source links. · [Third-party notices](THIRD-PARTY-NOTICES) · [Releases](https://github.com/seyalco/VPN-dock/releases)
