@@ -11,7 +11,7 @@
 </div>
 
 <p align="center">
-  <img src="https://github.com/seyalco/VPN-dock/releases/download/media/vpndock-main.png" alt="VPN Dock main window showing Ready state and saved VPN clients" width="660" />
+  <img src="https://raw.githubusercontent.com/seyalco/VPN-dock/media/vpndock-main.png" alt="VPN Dock main window showing Ready state and saved VPN clients" width="660" />
 </p>
 
 VPN Dock isolates a VPN application (native GUI, CLI, or Flatpak local-proxy app) inside private Linux namespaces with its own NetworkManager, D-Bus, and firewall kill switch, then gives you a single local endpoint on `127.0.0.1` (default port `1089`) for browsers, terminals, or per-app routing with [Tundock](https://github.com/seyalco/TUN-dock).
@@ -62,7 +62,7 @@ Grab the package for your system from the [**Releases page**](https://github.com
 <summary><strong>Screenshot: Built-in Help & Compatibility guide</strong></summary>
 
 <p align="center">
-  <img src="https://github.com/seyalco/VPN-dock/releases/download/media/vpndock-help.png" alt="VPN Dock built-in Help dialog" width="540" />
+  <img src="https://raw.githubusercontent.com/seyalco/VPN-dock/media/vpndock-help.png" alt="VPN Dock built-in Help dialog" width="540" />
 </p>
 
 </details>

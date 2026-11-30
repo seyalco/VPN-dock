@@ -138,8 +138,8 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           VER="${{ steps.meta.outputs.version }}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --title "VPN Dock ${VER}" --notes-file release-notes.md
+            gh release edit "${TAG}" --latest --title "VPN Dock ${VER}" --notes-file release-notes.md
             gh release upload "${TAG}" dist/* --clobber
           else
-            gh release create "${TAG}" dist/* --target "${GITHUB_SHA}" --title "VPN Dock ${VER}" --notes-file release-notes.md
+            gh release create "${TAG}" dist/* --latest --target "${GITHUB_SHA}" --title "VPN Dock ${VER}" --notes-file release-notes.md
           fi
