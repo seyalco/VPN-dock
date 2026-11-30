@@ -34,6 +34,7 @@ jobs:
             gir1.2-adw-1 \
             gir1.2-gdkpixbuf-2.0 \
             desktop-file-utils \
+            network-manager \
             rpm
 
       - name: Set up Go for portable launcher

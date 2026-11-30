@@ -149,6 +149,18 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual([c.command for c in items], ["/usr/bin/lantern"])
 
 
+class _DesktopPathProxy:
+    home = staticmethod(Path.home)
+
+    def __init__(self, overrides):
+        self._overrides = overrides
+
+    def __call__(self, *parts):
+        if parts in self._overrides:
+            return self._overrides[parts]
+        return Path(*parts)
+
+
 class DesktopSupportTest(unittest.TestCase):
     def setUp(self):
         scope = ExitStack()
@@ -158,10 +170,18 @@ class DesktopSupportTest(unittest.TestCase):
         self.data_home = self.root / "data"
         self.work = self.root / "work"
         self.work.mkdir()
+        self.fake_nm_etc = self.root / "etc-NetworkManager"
+        self.fake_nm_etc.mkdir()
         scope.enter_context(patch.dict(os.environ, {
             "XDG_CONFIG_HOME": str(self.config_home),
             "XDG_DATA_HOME": str(self.data_home),
         }, clear=False))
+
+    def _desktop_path_patch(self, extra=None):
+        overrides = {("/etc/NetworkManager",): self.fake_nm_etc}
+        if extra:
+            overrides.update(extra)
+        return patch("vpngate.desktop.Path", new=_DesktopPathProxy(overrides))
 
     def _make_exec(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -285,7 +305,8 @@ class DesktopSupportTest(unittest.TestCase):
         (gtk3 / "settings.ini").write_text("[Settings]\ngtk-icon-theme-name=breeze\n", encoding="utf-8")
 
         with patch("vpngate.desktop._system_tools", return_value=fake_tools), \
-             patch("vpngate.desktop.SYSTEM_PATH", str(bin_dir)):
+             patch("vpngate.desktop.SYSTEM_PATH", str(bin_dir)), \
+             self._desktop_path_patch():
             # 1. Lantern + profile + keyring + WebKitGTK + dotfile symlinks + protected profile.root
             work1 = self.work / "lantern"
             work1.mkdir()
@@ -338,10 +359,7 @@ class DesktopSupportTest(unittest.TestCase):
                 if Path("/etc/Proton").is_dir():
                     args = desktop_mounts(work3, "1.1.1.1", "vpngate0", executable=str(proton), profile=profile)
                     self.assertIn((str(profile.system / "proton"), "/etc/Proton"), _pair_args(args, "--bind"))
-                orig_path = desktop.Path
-                with patch("vpngate.desktop.Path", side_effect=lambda *p: (
-                    self.root / "no-such-etc-proton" if p == ("/etc/Proton",) else orig_path(*p)
-                )):
+                with self._desktop_path_patch({("/etc/Proton",): self.root / "no-such-etc-proton"}):
                     work4 = self.work / "proton-missing"
                     work4.mkdir()
                     with self.assertRaisesRegex(DesktopError, "/etc/Proton"):
@@ -401,7 +419,8 @@ class DesktopSupportTest(unittest.TestCase):
         exe = self._make_exec(self.root / "bin/openvpn")
         work = self.work / "nm"
         work.mkdir()
-        with patch("vpngate.desktop._system_tools", return_value=fake_tools):
+        with patch("vpngate.desktop._system_tools", return_value=fake_tools), \
+             self._desktop_path_patch():
             args = desktop_mounts(work, "1.1.1.1", "vpd-ingress", executable=str(exe))
 
         passwd_text = (work / "desktop/passwd").read_text(encoding="utf-8")
