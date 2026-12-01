@@ -205,3 +205,15 @@ button.dock-start {
   font-size: 13px;
   line-height: 1.4;
 }
+
+.terminal-command-view {
+  border-radius: 8px;
+  border: 1px solid @borders;
+  background-color: @view_bg_color;
+}
+
+.terminal-command-view textview,
+.terminal-command-view textview text {
+  color: @view_fg_color;
+  background-color: transparent;
+}

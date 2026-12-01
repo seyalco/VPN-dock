@@ -50,6 +50,11 @@ _MAX_NM_PLUGIN_SPEC_BYTES = 1024 * 1024
 _MAX_NM_PLUGIN_LIB_BYTES = 16 * 1024 * 1024
 _PROTON_EXECUTABLES = frozenset({"protonvpn-app", "protonvpn", "protonvpn-cli", "proton-vpn-gtk-app"})
 _NORDVPN_EXECUTABLES = frozenset({"nordvpn-gui", "nordvpn"})
+_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish"})
+_TERMINAL_EMULATORS = frozenset({
+    "konsole", "kitty", "ptyxis", "foot", "alacritty",
+    "kgx", "gnome-terminal", "xfce4-terminal", "wezterm", "xterm",
+})
 _ICON_ALIASES = {
     "lantern": ("org.getlantern.lantern", "Lantern", "lantern"),
     "nordvpn-gui": ("com.nordvpn.nordvpn-gui", "NordVPN", "nordvpn-gui"),
@@ -446,7 +451,94 @@ def _stage_nm_vpn_plugins(data, *, plugin_dirs=_NM_VPN_PLUGIN_DIRS, lib_dirs=_NM
     return args
 
 
-def _selected_mounts(hidden, home, protected, working_directory, executable):
+def _stage_openvpn_scripts(data):
+    """Provide benign no-op DNS hook scripts inside /etc/openvpn when profiles reference them."""
+    etc_openvpn = Path("/etc/openvpn")
+    try:
+        if not etc_openvpn.is_dir():
+            return []
+        resolved = etc_openvpn.resolve(strict=True)
+    except OSError:
+        return []
+    noop = data / "openvpn-noop-up"
+    noop.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    noop.chmod(0o755)
+    targets = ("update-resolv-conf", "update-systemd-resolved")
+    if all((resolved / name).is_file() and not (resolved / name).is_symlink() for name in targets):
+        return [item for name in targets for item in ("--ro-bind", str(noop), str(resolved / name))]
+
+    args = ["--tmpfs", str(resolved)]
+    try:
+        entries = sorted(resolved.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.name in targets:
+            continue
+        try:
+            if entry.is_dir():
+                if os.access(entry, os.R_OK | os.X_OK):
+                    args.extend(("--ro-bind", str(entry), str(resolved / entry.name)))
+            elif entry.is_file() and os.access(entry, os.R_OK):
+                args.extend(("--ro-bind", str(entry), str(resolved / entry.name)))
+        except OSError:
+            continue
+    for name in targets:
+        args.extend(("--ro-bind", str(noop), str(resolved / name)))
+    return args
+
+
+def _extract_command_path_candidates(command_args, working_directory, home):
+    """Collect candidate (raw_path, base_directory) pairs from CLI arguments or shell scripts."""
+    if not command_args:
+        return []
+    base_dir = Path(working_directory).resolve() if working_directory else home
+    candidates = []
+    head_name = Path(command_args[0]).name
+    if head_name in _SHELL_NAMES:
+        for index, word in enumerate(command_args[1:-1], 1):
+            if word == "--command" or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", word):
+                from .validation import _shell_commands
+
+                sim_cwd = base_dir
+                for sub in _shell_commands(command_args[index + 1]):
+                    if sub[0] == "cd":
+                        target = sub[2] if (len(sub) >= 3 and sub[1] == "--") else (sub[1] if len(sub) >= 2 else "~")
+                        candidates.append((target, sim_cwd))
+                        if target == "~":
+                            next_cwd = home
+                        elif target.startswith("~/"):
+                            next_cwd = Path(os.path.normpath(str(home / target[2:])))
+                        else:
+                            raw_target = Path(target)
+                            joined = raw_target if raw_target.is_absolute() else (sim_cwd / raw_target)
+                            next_cwd = Path(os.path.normpath(str(joined)))
+                        try:
+                            if next_cwd.is_dir():
+                                sim_cwd = next_cwd.resolve()
+                        except OSError:
+                            pass
+                        continue
+                    for token in sub:
+                        candidates.append((token, sim_cwd))
+                        if "=" in token:
+                            _, _, val = token.partition("=")
+                            if val:
+                                candidates.append((val, sim_cwd))
+                return candidates
+            if not word.startswith("-"):
+                break
+
+    for arg in command_args[1:]:
+        candidates.append((arg, base_dir))
+        if "=" in arg:
+            _, _, val = arg.partition("=")
+            if val:
+                candidates.append((val, base_dir))
+    return candidates
+
+
+def _selected_mounts(hidden, home, protected, working_directory, executable, command_args=()):
     """Restore narrowly selected files without bringing back host runtime paths."""
     user_trees = (home, Path("/tmp"))
 
@@ -456,6 +548,8 @@ def _selected_mounts(hidden, home, protected, working_directory, executable):
 
     args = []
     selected = None
+    bound_dirs = []
+    bound_files = set()
     if working_directory:
         cwd = Path(working_directory).resolve()
         if any(cwd.is_relative_to(path) for path in hidden):
@@ -469,6 +563,7 @@ def _selected_mounts(hidden, home, protected, working_directory, executable):
                     if info.st_uid != os.getuid() or info.st_mode & 0o022:
                         raise DesktopError("Choose a temporary program folder owned by your user and not writable by others.")
                 selected = cwd
+                bound_dirs.append(selected)
                 args.extend(("--ro-bind", str(cwd), str(cwd)))
     if executable:
         command = Path(executable).absolute()
@@ -481,8 +576,88 @@ def _selected_mounts(hidden, home, protected, working_directory, executable):
                 raise DesktopError("Choose an executable outside the host runtime and system state directories.")
             if not source.is_file() or not os.access(source, os.X_OK):
                 raise DesktopError("The selected desktop client is not an executable file.")
+            bound_files.add(command)
             args.extend(("--ro-bind", str(source), str(command)))
+
+    validated = []
+    seen_lexical = set()
+    for raw_value, base in _extract_command_path_candidates(command_args, working_directory, home):
+        if not raw_value or "\0" in raw_value or "://" in raw_value:
+            continue
+        if raw_value == "~":
+            lexical = home
+        elif raw_value.startswith("~/"):
+            lexical = Path(os.path.normpath(str(home / raw_value[2:])))
+        else:
+            raw_path = Path(raw_value)
+            joined = raw_path if raw_path.is_absolute() else (base / raw_path)
+            lexical = Path(os.path.normpath(str(joined)))
+        if lexical in seen_lexical:
+            continue
+        seen_lexical.add(lexical)
+        try:
+            if not lexical.exists():
+                continue
+        except OSError:
+            continue
+        if not any(lexical.is_relative_to(path) for path in hidden):
+            continue
+        source = lexical.resolve()
+        if any(lexical.is_relative_to(p) or source.is_relative_to(p) for p in protected):
+            raise DesktopError("Choose files outside VPN Dock's private configuration and runtime directories.")
+        is_dir = source.is_dir()
+        if is_dir and any(p.is_relative_to(lexical) or p.is_relative_to(source) for p in protected):
+            raise DesktopError("Choose a folder outside VPN Dock's private configuration and runtime directories.")
+        if lexical == home or not allowed(lexical):
+            continue
+        if any(source.is_relative_to(tree) for tree in (Path("/run"), Path("/var"), Path("/root"))):
+            raise DesktopError("Choose files outside the host runtime and system state directories.")
+        if lexical.is_relative_to(Path("/tmp")):
+            linfo = lexical.lstat()
+            info = source.stat()
+            if (linfo.st_uid != os.getuid() or info.st_uid != os.getuid()
+                    or info.st_mode & 0o022):
+                raise DesktopError("Choose temporary files owned by your user and not writable by others.")
+        validated.append((is_dir, lexical, source))
+
+    validated.sort(key=lambda entry: (0 if entry[0] else 1, len(entry[1].parts), str(entry[1])))
+    for is_dir, lexical, source in validated:
+        if any(lexical.is_relative_to(bound_dir) for bound_dir in bound_dirs) or lexical in bound_files:
+            continue
+        args.extend(("--ro-bind", str(source), str(lexical)))
+        if is_dir:
+            bound_dirs.append(lexical)
+        else:
+            bound_files.add(lexical)
     return args
+
+
+def terminal_command(command, *, working_directory=None):
+    """Wrap a CLI command in an isolated desktop terminal emulator when requested."""
+    if not command:
+        raise DesktopError("Choose a command to run in the terminal.")
+    if _executable_names(command[0]) & _TERMINAL_EMULATORS:
+        return list(command)
+    cwd = str(working_directory) if working_directory else ""
+    shell_exec = ["/bin/sh", "-c", f"exec {shlex.join(command)}"]
+    specs = (
+        ("konsole", lambda exe: [exe, "--nofork", *(["--workdir", cwd] if cwd else []), "-e", *shell_exec]),
+        ("kitty", lambda exe: [exe, "--single-instance=no", *(["--directory", cwd] if cwd else []), "--", *command]),
+        ("ptyxis", lambda exe: [exe, "--standalone", *(["--working-directory", cwd] if cwd else []), "--", *command]),
+        ("foot", lambda exe: [exe, *(["--working-directory", cwd] if cwd else []), "--", *command]),
+        ("alacritty", lambda exe: [exe, *(["--working-directory", cwd] if cwd else []), "-e", *command]),
+        ("kgx", lambda exe: [exe, *(["--working-directory", cwd] if cwd else []), "-e", *shell_exec]),
+        ("gnome-terminal", lambda exe: [exe, "--wait", *(["--working-directory", cwd] if cwd else []), "--", *command]),
+        ("xfce4-terminal", lambda exe: [exe, "--disable-server", *(["--working-directory", cwd] if cwd else []), "-x", *command]),
+        ("wezterm", lambda exe: [exe, "start", *(["--cwd", cwd] if cwd else []), "--", *command]),
+        ("xterm", lambda exe: [exe, "-e", *shell_exec]),
+    )
+    for name, builder in specs:
+        if executable := shutil.which(name, path=SYSTEM_PATH):
+            return builder(executable)
+    raise DesktopError(
+        "No supported terminal emulator found (install konsole, kitty, ptyxis, foot, alacritty, gnome-terminal, or xterm)."
+    )
 
 
 def _ensure_owned_subdir(path):
@@ -505,7 +680,7 @@ def _ensure_mount_file(path):
 
 
 def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_display=False,
-                   executable=None, keyring=None, profile=None):
+                   executable=None, command_args=(), keyring=None, profile=None):
     """Build the mounts and environment for a fresh private desktop stack."""
     dep = desktop_dependencies(require_display=require_display)
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", uplink):
@@ -525,7 +700,7 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
         if any(path.is_relative_to(profile.root) for path in protected):
             raise DesktopError("The private profile directory must be separate from the app and its display.")
         protected += (profile.root,)
-    restore = _selected_mounts(hidden, home, protected, working_directory, executable)
+    restore = _selected_mounts(hidden, home, protected, working_directory, executable, command_args)
 
     is_lantern = bool(executable and _lantern_daemon([executable]))
     is_nordvpn = bool(executable and _nordvpn_daemon([executable]))
@@ -552,8 +727,9 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
     _write(data / "machine-id", secrets.token_hex(16) + "\n")
     _write(data / "resolv.conf", f"nameserver {resolver}\noptions timeout:3 attempts:2\n")
     _write(data / "hosts", "127.0.0.1 localhost vpndock\n::1 localhost\n")
+    shell = "/bin/bash" if Path("/bin/bash").is_file() else "/bin/sh"
     _write(data / "passwd", (
-        f"root:x:0:0:VPN Dock desktop:{HOME}:/bin/sh\n"
+        f"root:x:0:0:VPN Dock desktop:{HOME}:{shell}\n"
         "nm-openvpn:x:0:0:NetworkManager OpenVPN:/:/sbin/nologin\n"
         "nobody:x:65534:65534:Nobody:/:/sbin/nologin\n"
     ))
@@ -653,11 +829,14 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
             if resolved not in args:
                 args.extend(("--tmpfs", resolved))
     args.extend(_stage_nm_vpn_plugins(data))
+    args.extend(_stage_openvpn_scripts(data))
 
     environment = {
         "HOME": HOME,
         "USER": "root",
         "LOGNAME": "root",
+        "SHELL": shell,
+        "TERM": "xterm-256color",
         "PATH": SYSTEM_PATH,
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "XDG_RUNTIME_DIR": RUNTIME,

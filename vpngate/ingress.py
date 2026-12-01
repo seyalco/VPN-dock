@@ -94,19 +94,39 @@ def _credential(value):
     return decoded
 
 
-def ingress_configuration(upstream):
+def ingress_configuration(upstream, *, server=None, netns_path=None, udp=False):
+    target_host = server or ("127.0.0.1" if netns_path is None else upstream.host)
+    target_port = upstream.port if (server is not None or netns_path is not None) else RELAY_PORT
     outbound = {
-        "type": "socks", "tag": "upstream", "server": "127.0.0.1",
-        "server_port": RELAY_PORT, "version": "5", "network": "tcp",
+        "type": "socks",
+        "tag": "upstream",
+        "server": target_host,
+        "server_port": target_port,
+        "version": "5",
     }
+    if not udp:
+        outbound["network"] = "tcp"
     if upstream.username:
         outbound.update(username=upstream.username, password=upstream.password)
-    return {
+
+    inbound = {
+        "type": "tun",
+        "interface_name": UPLINK_INTERFACE,
+        "address": [UPLINK_ADDRESS],
+        "mtu": 1400,
+        "auto_route": False,
+        "dns_mode": "disabled",
+    }
+    if netns_path is not None:
+        inbound["netns"] = "vpn"
+
+    rules = [{"port": 53, "action": "hijack-dns"}]
+    if not udp:
+        rules.append({"network": "udp", "action": "reject"})
+
+    config = {
         "log": {"disabled": True},
-        "inbounds": [{
-            "type": "tun", "interface_name": UPLINK_INTERFACE,
-            "address": [UPLINK_ADDRESS], "auto_route": False, "dns_mode": "disabled",
-        }],
+        "inbounds": [inbound],
         "outbounds": [outbound],
         "dns": {
             "servers": [{
@@ -116,35 +136,51 @@ def ingress_configuration(upstream):
             "final": "resolver", "strategy": "ipv4_only",
         },
         "route": {
-            "rules": [
-                {"port": 53, "action": "hijack-dns"},
-                {"network": "udp", "action": "reject"},
-            ],
+            "rules": rules,
             "final": "upstream",
         },
     }
+    if netns_path is not None:
+        config["network_namespaces"] = [{"type": "default", "tag": "vpn", "path": netns_path}]
+    return config
 
 
-def _authenticate(path, upstream):
+def _probe_upstream(upstream):
+    """Connect to the SOCKS5 upstream, verify auth, and probe UDP ASSOCIATE support."""
     from .core import GatewayError, receive_exact
 
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as relay:
-            relay.settimeout(0.5)
-            relay.connect(str(path))
+        sock = socket.create_connection((upstream.host, upstream.port), timeout=1.5)
+    except OSError:
+        return None
+
+    with sock:
+        sock.settimeout(1.5)
+        try:
             method = 2 if upstream.username else 0
-            relay.sendall(bytes((5, 1, method)))
-            selected = receive_exact(relay, 2)
+            sock.sendall(bytes((5, 1, method)))
+            selected = receive_exact(sock, 2)
             if selected != bytes((5, method)):
                 raise GatewayError("The SOCKS5 upstream did not accept the selected authentication method.")
             if method:
                 username, password = upstream.username.encode("utf-8"), upstream.password.encode("utf-8")
-                relay.sendall(bytes((1, len(username))) + username + bytes((len(password),)) + password)
-                if receive_exact(relay, 2) != b"\x01\x00":
+                sock.sendall(bytes((1, len(username))) + username + bytes((len(password),)) + password)
+                if receive_exact(sock, 2) != b"\x01\x00":
                     raise GatewayError("The SOCKS5 upstream rejected the supplied credentials.")
-    except (OSError, EOFError):
-        return False
-    return True
+        except (OSError, EOFError):
+            return None
+
+        peer_ip = sock.getpeername()[0].split("%", 1)[0]
+        udp_supported = False
+        sock.settimeout(1.0)
+        try:
+            probe = b"\x05\x03\x00\x04" + bytes(18) if ":" in peer_ip else b"\x05\x03\x00\x01" + bytes(6)
+            sock.sendall(probe)
+            header = receive_exact(sock, 4)
+            udp_supported = len(header) == 4 and header[0] == 5 and header[1] == 0
+        except (OSError, EOFError):
+            udp_supported = False
+        return peer_ip, udp_supported
 
 
 def _socat_path(path):
@@ -158,35 +194,40 @@ def start_chained(gateway, upstream, stop):
 
     processes = []
     gateway.uplink_processes = processes
-    ip, socat = gateway.tools["ip"], gateway.tools["socat"]
-    relay_path = gateway.directory / "ingress.sock"
-    relay_address = _socat_path(relay_path)
-    gateway._network(ip, "link", "set", "dev", "lo", "up")
-    processes.append(gateway._spawn("Upstream relay", [
-        socat, f"UNIX-LISTEN:{relay_address},fork,mode=0600", upstream.tcp_destination,
-    ]))
-    processes.append(gateway._spawn("Private relay", gateway._enter(
-        socat, f"TCP4-LISTEN:{RELAY_PORT},bind=127.0.0.1,reuseaddr,fork", f"UNIX-CONNECT:{relay_address}",
-    ), fds=gateway.namespace_fds))
+    ip_tool = gateway.tools["ip"]
+    gateway._network(ip_tool, "link", "set", "dev", "lo", "up")
+
+    peer_ip, udp_supported = gateway._wait(
+        lambda: _probe_upstream(upstream),
+        stop, 8, "Could not reach the selected SOCKS5 upstream.",
+    )
+    if stop.is_set():
+        raise InterruptedError("Stopped.")
+    if udp_supported:
+        gateway.output("VPN Dock", "Upstream SOCKS5 supports UDP ASSOCIATE; TCP, UDP, and DNS uplink enabled.")
+    else:
+        gateway.output("VPN Dock", "Upstream SOCKS5 is TCP-only (UDP ASSOCIATE unavailable); TCP and DNS uplink enabled.")
 
     def check_processes():
         if any(process.poll() is not None for process in processes):
-            raise GatewayError("The private SOCKS5 uplink stopped. See Activity for relay startup details.")
+            raise GatewayError("The private SOCKS5 uplink stopped. See Activity for uplink startup details.")
 
-    def authenticate():
-        check_processes()
-        return _authenticate(relay_path, upstream)
-
-    gateway._wait(authenticate, stop, 8, "Could not reach the selected SOCKS5 upstream.")
-    if stop.is_set():
-        raise InterruptedError("Stopped.")
+    user_fd, net_fd = gateway.namespace_fds
     fd = os.memfd_create("vpndock-ingress", os.MFD_CLOEXEC)
     with os.fdopen(fd, "wb") as config:
-        config.write(json.dumps(ingress_configuration(upstream)).encode("utf-8"))
+        profile = ingress_configuration(
+            upstream,
+            server=peer_ip,
+            netns_path=f"/proc/self/fd/{net_fd}",
+            udp=udp_supported,
+        )
+        config.write(json.dumps(profile).encode("utf-8"))
         config.flush()
-        processes.append(gateway._spawn("Private SOCKS5 uplink", gateway._enter(
-            gateway.tools["sing-box"], "run", "-c", f"/proc/self/fd/{fd}",
-        ), fds=(*gateway.namespace_fds, fd)))
+        processes.append(gateway._spawn(
+            "Private SOCKS5 uplink",
+            ["--userns", str(user_fd), gateway.tools["sing-box"], "run", "-c", f"/proc/self/fd/{fd}"],
+            fds=(user_fd, net_fd, fd),
+        ))
 
     def interface_ready():
         check_processes()
@@ -197,6 +238,6 @@ def start_chained(gateway, upstream, stop):
                    for link in links)
 
     gateway._wait(interface_ready, stop, 8, "The private SOCKS5 TUN did not become ready.")
-    gateway._network(ip, "-4", "route", "add", "default", "via", UPLINK_GATEWAY,
+    gateway._network(ip_tool, "-4", "route", "add", "default", "via", UPLINK_GATEWAY,
                      "dev", UPLINK_INTERFACE, "metric", UPLINK_METRIC)
     return processes

@@ -22,8 +22,8 @@ VPN Dock isolates a VPN application (native GUI, CLI, or Flatpak local-proxy app
 
 ```mermaid
 flowchart LR
-    Client["VPN Client<br/>(Proton VPN · Lantern ·<br/>Carburetor Flatpak · OpenVPN)"] --> Box["Private VPN Dock Box<br/>(Isolated Net · Mount · NM · D-Bus)"]
-    Upstream["Optional Upstream<br/>SOCKS5 Proxy"] -.->|"TCP + DoH DNS"| Box
+    Client["VPN Client<br/>(Proton VPN · Lantern ·<br/>Carburetor Flatpak · OpenVPN · wireproxy)"] --> Box["Private VPN Dock Box<br/>(Isolated Net · Mount · NM · D-Bus)"]
+    Upstream["Optional Upstream<br/>SOCKS5 Proxy"] -.->|"TCP / UDP + DoH DNS"| Box
     Box --> Exit["VPN TUN / WG<br/>or Client Local Proxy"]
     Exit --> KillSwitch["Fail-Closed nftables<br/>Kill Switch"]
     KillSwitch --> Bridge["Host Loopback Proxy<br/>socks5://127.0.0.1:1089<br/>http://127.0.0.1:1089"]
@@ -38,23 +38,24 @@ Grab the package for your system from the [**Releases page**](https://github.com
 
 | Distribution | File to download | Install & run |
 | :--- | :--- | :--- |
-| **Debian / Ubuntu / Linux Mint** | `vpndock_0.9.0-1_amd64.deb` | `sudo apt install ./vpndock_0.9.0-1_amd64.deb` *(adds to app menu)* |
-| **Fedora / RHEL / openSUSE** | `vpndock-0.9.0-1.x86_64.rpm` | `sudo dnf install ./vpndock-0.9.0-1.x86_64.rpm` *(adds to app menu)* |
-| **Any Linux x86-64 (Portable)** | `VPN-Dock-0.9.0-linux-x86_64` | `chmod +x VPN-Dock-0.9.0-linux-x86_64 && ./VPN-Dock-0.9.0-linux-x86_64` |
+| **Debian / Ubuntu / Linux Mint** | `vpndock_0.9.1-1_amd64.deb` | `sudo apt install ./vpndock_0.9.1-1_amd64.deb` *(adds to app menu)* |
+| **Fedora / RHEL / openSUSE** | `vpndock-0.9.1-1.x86_64.rpm` | `sudo dnf install ./vpndock-0.9.1-1.x86_64.rpm` *(adds to app menu)* |
+| **Any Linux x86-64 (Portable)** | `VPN-Dock-0.9.1-linux-x86_64` | `chmod +x VPN-Dock-0.9.1-linux-x86_64 && ./VPN-Dock-0.9.1-linux-x86_64` |
 
 ---
 
 ## Quick Start
 
-1. **Choose a VPN client** — Pick an app via **Installed apps**, **Browse**, or **Terminal command…**. Recent selections stay pinned as quick-select pills.
+1. **Choose a VPN client** — Pick an app via **Installed apps**, **Browse**, or **Terminal command…** (single-line or multi-line shell commands such as `cd /path && ./wireproxy --config profile.conf`, plus optional **Run in terminal window**). Recent selections stay pinned as quick-select pills.
 2. **Optional upstream proxy** — Leave **Upstream SOCKS5** empty for direct internet access, or enter an existing proxy such as `socks5://127.0.0.3:2080` to chain your VPN through it.
-3. **Start & connect** — Click **Start**, then sign in and connect inside the VPN window that opens. Leave **VPN interface** on `auto` for automatic detection.
+3. **Start & connect** — Click **Start**, then sign in and connect inside the VPN window or terminal that opens. Leave **VPN interface** on `auto` for automatic detection.
 4. **Use the local proxy** — Once status shows **Ready**, point your browser, app, or [Tundock](https://github.com/seyalco/TUN-dock) to `socks5://127.0.0.1:1089` or `http://127.0.0.1:1089`. Both protocols share the same port (`IPv4 TCP`).
 
 ### Client Tips & Compatibility
 
-- **Proton VPN (`protonvpn-app`)**: Fully supported via native `.rpm` / `.deb`. When chaining behind an **Upstream SOCKS5** proxy (TCP-only), open Proton VPN **Settings → Connection** and enable **"Use Proton VPN protocols"** (*Smart*, *WireGuard TCP*, or *Stealth*) or choose **OpenVPN (TCP)**. Leave Upstream SOCKS5 empty for UDP-only *WireGuard (UDP)* or *OpenVPN (UDP)*.
-- **Lantern, NordVPN, OpenVPN, WireGuard**: Supported via native `.rpm` / `.deb` or standalone Linux binaries.
+- **Proton VPN (`protonvpn-app` & `.ovpn`)**: Fully supported via native `.rpm` / `.deb` or Proton `.ovpn` profiles with `/usr/bin/openvpn`. When chaining behind a TCP-only **Upstream SOCKS5** proxy, use **WireGuard TCP / Stealth** or **OpenVPN (TCP)** (e.g. `.tcp.ovpn`). UDP profiles (*WireGuard (UDP)* / *OpenVPN (UDP)*) also traverse Upstream SOCKS5 automatically when the upstream proxy supports **SOCKS5 UDP ASSOCIATE**; otherwise leave Upstream SOCKS5 empty for direct mode.
+- **CLI & Terminal Clients (`wireproxy`, `openvpn`, `konsole`, `kitty`)**: Paste `cd /dir && ./wireproxy --config "/path/profile.conf"` (even across multiple lines) into **Terminal command…**. VPN Dock extracts `cd` into Working folder, mounts referenced config files read-only inside the sandbox, detects dual-stack loopback listeners, provides benign no-op `/etc/openvpn/update-resolv-conf` / `update-systemd-resolved` hooks, recognizes both `tun` and kernel `ovpn` DCO interfaces, and supports **Run in terminal window** as well as `Terminal=true` `.desktop` entries (or `--auth-user-pass /path/to/auth.txt` for unattended OpenVPN sign-in).
+- **Lantern & NordVPN**: Supported via native `.rpm` / `.deb` packages.
 - **Flatpak apps (such as Carburetor / Tor)**: Flatpak apps that expose a local `SOCKS5` or `HTTP CONNECT` proxy run cleanly inside VPN Dock's private network when **VPN interface** is `auto`. Flatpak apps cannot create `TUN`/`WireGuard` interfaces because Flatpak's sandbox strips `CAP_NET_ADMIN` — use a native package for TUN-based VPNs.
 - **Unsupported**: Snap packages, portal launchers (`flatpak-spawn`), browser extensions, and X11-only GUI apps.
 
@@ -84,8 +85,8 @@ Grab the package for your system from the [**Releases page**](https://github.com
 <summary><strong>Network Isolation & Kill Switch Architecture</strong></summary>
 
 - **Direct uplink**: Uses `pasta` user-space networking (`vpngate0`) in the private namespace.
-- **SOCKS5 upstream mode**: Creates a private `TUN` (`vpd-ingress`) backed by a Unix-socket relay to the upstream SOCKS5 proxy, with DNS-over-HTTPS bootstrap queries sent through the upstream proxy.
-- **Native VPN vs. Flatpak local-proxy**: Native VPN clients run in private user/mount/PID namespaces with a staged private NetworkManager and D-Bus. Standard `flatpak run` entries run nested inside the private network namespace with `--share=network` and `PR_SET_CHILD_SUBREAPER` so their local `SOCKS5` / `HTTP CONNECT` listeners are detected reliably while keeping the host network isolated.
+- **SOCKS5 upstream mode**: Host-side `sing-box` joins the private user namespace (`--userns` with `CAP_SYS_ADMIN` / `CAP_NET_ADMIN`) to create `vpd-ingress` inside the private network namespace after probing the upstream SOCKS5 proxy for `UDP ASSOCIATE` support — relaying TCP, DoH DNS, and UDP (when supported, otherwise automatically falling back to TCP + DNS).
+- **Native VPN vs. Flatpak local-proxy**: Native VPN clients run in private user/mount/PID namespaces with staged private NetworkManager, D-Bus, benign OpenVPN DNS hook stubs, and read-only mounts for referenced CLI config arguments. Standard `flatpak run` entries run nested inside the private network namespace with `--share=network` and `PR_SET_CHILD_SUBREAPER` so their local `SOCKS5` / `HTTP CONNECT` listeners are detected reliably while keeping the host network isolated.
 - **Fail-closed `nftables` kill switch (`vpndock_egress`)**: The outbound proxy runs under a delegated subordinate Linux UID (`PROXY_ID = 1`). Private `nftables` permits IPv4 TCP traffic *only* through the verified VPN interface or exact client-owned loopback proxy, plus replies to the local bridge. Any disconnect immediately drops traffic instead of falling back to the base host network.
 - **Trust model**: The selected client's own network operations happen inside the private namespaces, but native/Flatpak clients should still be trusted executables.
 
@@ -116,7 +117,7 @@ VPNDOCK_SING_BOX=/path/to/sing-box /usr/bin/python3 tests/integration.py
 
 # Build single-file portable + .deb + .rpm
 ./packaging/make-portable.sh --engine /path/to/sing-box --engine-license /path/to/LICENSE \
-  --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 /tmp/VPN-Dock-0.9.0-linux-x86_64
+  --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 /tmp/VPN-Dock-0.9.1-linux-x86_64
 /usr/bin/python3 packaging/make-packages.py --engine /path/to/sing-box --engine-license /path/to/LICENSE \
   --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 --output-dir /tmp
 ```
@@ -128,9 +129,9 @@ VPNDOCK_SING_BOX=/path/to/sing-box /usr/bin/python3 tests/integration.py
 ## راهنمای سریع
 
 ۱. بستهٔ `.rpm` (فدورا)، `.deb` (اوبونتو/دبیان) یا نسخهٔ قابل‌حمل را از [صفحهٔ Release](https://github.com/seyalco/VPN-dock/releases/latest) نصب یا اجرا کنید.
-۲. با **Installed apps** یا **Browse** برنامهٔ VPN خود را انتخاب کنید (مثل **Proton VPN**، **Lantern** یا نسخهٔ فلت‌پک **Carburetor**).
-۳. در صورت نیاز آدرس پروکسی بالادست را در **Upstream SOCKS5** وارد کنید (مثلاً `socks5://127.0.0.3:2080`) وگرنه خالی بگذارید؛ برای **Proton VPN** روی پروکسی بالادست، در تنظیمات خود Proton گزینهٔ **Use Proton VPN protocols** را فعال کنید.
-۴. **Start** را بزنید، داخل VPN متصل شوید و پس از **Ready** شدن، آدرس `socks5://127.0.0.1:1089` یا `http://127.0.0.1:1089` را در مرورگر یا **Tundock** استفاده کنید.
+۲. با **Installed apps**، **Browse** یا **Terminal command…** برنامهٔ VPN یا دستور ترمینالی خود را انتخاب کنید (از جمله دستورات چندخطی `cd ... && ./wireproxy` یا `openvpn --config profile.ovpn` همراه با گزینهٔ **Run in terminal window**).
+۳. در صورت نیاز آدرس پروکسی بالادست را در **Upstream SOCKS5** وارد کنید (مثلاً `socks5://127.0.0.3:2080`) وگرنه خالی بگذارید؛ در صورت پشتیبانی پروکسی از **UDP ASSOCIATE**، پروتکل‌های UDP (مثل `wireproxy`) هم خودکار عبور می‌کنند و برای پروکسی‌های TCP-only می‌توانید از **OpenVPN TCP** (`.tcp.ovpn`) یا گزینه‌های **Use Proton VPN protocols** استفاده کنید.
+۴. **Start** را بزنید، داخل VPN یا ترمینال بازشده متصل شوید و پس از **Ready** شدن، آدرس `socks5://127.0.0.1:1089` یا `http://127.0.0.1:1089` را در مرورگر یا **Tundock** استفاده کنید.
 
 ---
 

@@ -32,6 +32,10 @@ RESOLVER = "1.1.1.1"
 PROXY_ID = 1
 
 
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+_FORBIDDEN_LAUNCHERS = frozenset({"sudo", "pkexec", "systemctl", "xdg-open", "cd"})
+
+
 class GatewayError(RuntimeError):
     pass
 
@@ -41,12 +45,205 @@ class SingBoxMissingError(GatewayError):
 
 
 @dataclass(frozen=True)
+class LaunchSpec:
+    argv: list[str]
+    executable: str
+    directory: Path | None = None
+
+
+def _scan_raw_clauses(raw: str):
+    """Split a shell command string into (text, operator, next_offset) clauses."""
+    clauses = []
+    start = 0
+    index = 0
+    length = len(raw)
+    quote = None
+    while index < length:
+        char = raw[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"':
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            index += 1
+            continue
+        if char == "#" and (index == 0 or raw[index - 1] in " \t\r\n;&|"):
+            while index < length and raw[index] != "\n":
+                index += 1
+            continue
+        if raw[index:index + 2] in {"&&", "||"}:
+            op = raw[index:index + 2]
+            clauses.append((raw[start:index], op, index + 2))
+            index += 2
+            start = index
+            continue
+        if char in {";", "\n", "|"}:
+            clauses.append((raw[start:index], char, index + 1))
+            index += 1
+            start = index
+            continue
+        if char == "&" and not (index > 0 and raw[index - 1] in "<>"):
+            clauses.append((raw[start:index], char, index + 1))
+            index += 1
+            start = index
+            continue
+        index += 1
+    if start <= length:
+        clauses.append((raw[start:], "", length))
+    return clauses
+
+
+def split_shell_command(raw: str):
+    """Tokenize a shell-like command into non-empty (tokens, operator, raw_text, next_offset) clauses."""
+    lexer = shlex.shlex(raw, posix=True, punctuation_chars=";&|\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    try:
+        list(lexer)
+    except ValueError as error:
+        raise GatewayError("Check the quoting in the VPN command.") from error
+
+    statements = []
+    for clause_text, op, next_offset in _scan_raw_clauses(raw):
+        try:
+            tokens = shlex.split(clause_text)
+        except ValueError as error:
+            raise GatewayError("Check the quoting in the VPN command.") from error
+        if tokens:
+            statements.append((tokens, op, clause_text.strip(), next_offset))
+        elif op in {"|", "||", "&"}:
+            raise GatewayError("Check the operators in the VPN command.")
+    return statements
+
+
+def _parse_cd_target(tokens):
+    if not tokens or tokens[0] != "cd":
+        return None
+    if len(tokens) == 1:
+        return "~"
+    if len(tokens) == 2 and tokens[1] != "--":
+        return tokens[1]
+    if len(tokens) == 3 and tokens[1] == "--":
+        return tokens[2]
+    raise GatewayError("Check the cd command before your VPN command.")
+
+
+def _strip_leading_cd(raw: str, base_directory: Path, *, check_dirs: bool = True):
+    """Strip leading `cd` clauses and return (remaining_statements, remaining_script, folder, stripped)."""
+    statements = split_shell_command(raw)
+    folder = base_directory
+    stripped = False
+    remaining_start = 0
+    index = 0
+    while index < len(statements):
+        tokens, op, _clause_text, next_offset = statements[index]
+        if tokens[0] != "cd":
+            break
+        if index + 1 >= len(statements):
+            if check_dirs:
+                raise GatewayError("Enter the VPN command to run after cd, or set Working folder instead.")
+            break
+        if op not in {"&&", ";", "\n"}:
+            break
+        target = _parse_cd_target(tokens)
+        if check_dirs:
+            next_folder = Path.home().resolve() if target == "~" else (folder / Path(target).expanduser()).resolve()
+            if not next_folder.is_dir():
+                raise GatewayError(f"Working folder does not exist: {target}")
+            folder = next_folder
+        stripped = True
+        remaining_start = next_offset
+        index += 1
+
+    remaining = statements[index:]
+    remaining_script = raw[remaining_start:].strip() if stripped else raw.strip()
+    return remaining, remaining_script, folder, stripped
+
+
+def normalize_terminal_input(raw: str, directory: str = "") -> tuple[str, str]:
+    """Fold leading `cd` lines/clauses into the working folder and return a clean single-line command."""
+    cleaned_dir = directory.strip()
+    base = Path(cleaned_dir or Path.home()).expanduser().resolve()
+    if cleaned_dir and not base.is_dir():
+        raise GatewayError("Choose an existing working folder.")
+    remaining, remaining_script, folder, stripped = _strip_leading_cd(raw, base, check_dirs=True)
+    effective_dir = str(folder) if stripped else directory
+    if not remaining:
+        return "", effective_dir
+    if "\n" in remaining_script:
+        parts = []
+        for idx, (_tokens, op, clause_text, _next_offset) in enumerate(remaining):
+            parts.append(clause_text)
+            if idx + 1 < len(remaining):
+                parts.append(";" if op == "\n" else (op or ";"))
+        normalized = " ".join(parts).strip()
+        return normalized, effective_dir
+    return remaining_script, effective_dir
+
+
+def command_head_tokens(command: str) -> list[str]:
+    """Return leading command tokens after skipping any `cd` clauses and `KEY=VAL` assignments."""
+    try:
+        remaining, _, _, _ = _strip_leading_cd(command, Path.home(), check_dirs=False)
+    except GatewayError:
+        return command.split()
+    if not remaining:
+        return []
+    tokens = list(remaining[0][0])
+    while tokens and _ASSIGNMENT.fullmatch(tokens[0]):
+        tokens.pop(0)
+    return tokens
+
+
+def display_command_name(command: str) -> str:
+    """Derive a concise display name from a VPN command string."""
+    tokens = command_head_tokens(command)
+    if tokens:
+        return Path(tokens[0]).name or tokens[0]
+    parts = command.split()
+    return (Path(parts[0]).name or parts[0]) if parts else command
+
+
+def _expand_arg_paths(args: list[str]) -> list[str]:
+    """Expand `~/` prefixes in CLI arguments when the target exists on the host."""
+    expanded = []
+    for arg in args:
+        if arg.startswith("~/"):
+            candidate = Path(arg).expanduser()
+            expanded.append(str(candidate) if candidate.exists() else arg)
+        elif "=" in arg:
+            key, _, val = arg.partition("=")
+            if key.startswith("-") and val.startswith("~/"):
+                candidate = Path(val).expanduser()
+                expanded.append(f"{key}={candidate}" if candidate.exists() else arg)
+            else:
+                expanded.append(arg)
+        else:
+            expanded.append(arg)
+    return expanded
+
+
+@dataclass(frozen=True)
 class Config:
     command: str
     interface: str
     port: int
     directory: str = ""
     upstream: str = ""
+    terminal: bool = False
 
     def working_directory(self):
         path = Path(self.directory or Path.home()).expanduser().resolve()
@@ -54,31 +251,78 @@ class Config:
             raise GatewayError("Choose an existing working folder.")
         return path
 
-    def argv(self):
+    def resolve_launch(self) -> LaunchSpec:
         if (not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", self.interface)
                 or self.interface in {UPLINK, CHAIN_UPLINK, *NM_INTERNAL_INTERFACES, "lo", ".", ".."}
                 or self.interface.startswith("-")):
             raise GatewayError("Enter the private VPN interface name, for example tun0 or wg0.")
         if not isinstance(self.port, int) or not 1024 <= self.port <= 65535:
             raise GatewayError("Choose a local TCP port from 1024 to 65535.")
-        try:
-            args = shlex.split(self.command)
-        except ValueError as error:
-            raise GatewayError("Check the quoting in the VPN command.") from error
+
+        explicit_dir = bool(self.directory.strip())
         folder = self.working_directory()
-        name = os.path.expanduser(args[0]) if args else ""
-        executable = shutil.which(str(folder / name) if "/" in name else name) if name else None
+        remaining, remaining_script, folder, cd_stripped = _strip_leading_cd(self.command, folder, check_dirs=True)
+        if cd_stripped:
+            explicit_dir = True
+
         from .validation import flatpak_target, validate_native
 
-        validate_native(args, executable=executable, directory=folder)
-        if not executable:
+        if not remaining:
             raise GatewayError("Choose an executable native VPN client.")
-        if Path(executable).name in {"sudo", "pkexec", "systemctl", "xdg-open"}:
-            raise GatewayError("Choose the VPN executable itself.")
-        resolved = [os.path.abspath(executable), *args[1:]]
-        if flatpak_target(resolved) is not None and self.interface != "auto":
-            raise GatewayError("Flatpak apps only support local-proxy mode in VPN Dock. Set VPN interface to auto.")
-        return resolved
+
+        first_tokens, first_op, _, _ = remaining[0]
+        is_compound = len(remaining) > 1 or first_op in {"|", "||", "&"}
+
+        if is_compound:
+            shell_bin = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+            if not shell_bin or not Path(shell_bin).is_file():
+                raise GatewayError("Choose an executable native VPN client.")
+            resolved_exe = os.path.abspath(shell_bin)
+            resolved = [resolved_exe, "-c", remaining_script]
+            validate_native(resolved, executable=resolved_exe, directory=folder)
+        else:
+            assignments = []
+            cmd_tokens = list(first_tokens)
+            while cmd_tokens and _ASSIGNMENT.fullmatch(cmd_tokens[0]):
+                assignments.append(cmd_tokens.pop(0))
+            if not cmd_tokens:
+                raise GatewayError("Choose an executable native VPN client.")
+            if cmd_tokens[0] == "cd":
+                raise GatewayError("Enter the VPN command to run after cd, or set Working folder instead.")
+
+            name = os.path.expanduser(cmd_tokens[0])
+            executable = shutil.which(str(folder / name) if "/" in name else name) if name else None
+
+            if assignments:
+                env_bin = shutil.which("env")
+                if not env_bin:
+                    raise GatewayError("The env launcher is required for environment variable assignments.")
+                validate_args = [env_bin, *assignments, *cmd_tokens]
+                validate_native(validate_args, executable=executable, directory=folder)
+            else:
+                validate_native(cmd_tokens, executable=executable, directory=folder)
+
+            if not executable:
+                raise GatewayError("Choose an executable native VPN client.")
+            if Path(executable).name in _FORBIDDEN_LAUNCHERS:
+                raise GatewayError("Choose the VPN executable itself.")
+
+            resolved_exe = os.path.abspath(executable)
+            expanded_rest = _expand_arg_paths(cmd_tokens[1:])
+            if assignments:
+                resolved = [os.path.abspath(env_bin), *assignments, resolved_exe, *expanded_rest]
+            else:
+                resolved = [resolved_exe, *expanded_rest]
+
+        if flatpak_target(resolved) is not None:
+            if self.interface != "auto":
+                raise GatewayError("Flatpak apps only support local-proxy mode in VPN Dock. Set VPN interface to auto.")
+            if self.terminal:
+                raise GatewayError("Flatpak apps cannot use Run in terminal window.")
+        return LaunchSpec(argv=resolved, executable=resolved_exe, directory=(folder if explicit_dir else None))
+
+    def argv(self):
+        return self.resolve_launch().argv
 
 
 def remove_owned_socket(path, device, inode):
@@ -368,7 +612,7 @@ class Gateway:
             raise InterruptedError("Stopped.")
         if "VPNDOCK_EXPORT_SOCKET" in os.environ or "VPNDOCK_EXPORT_PORT" in os.environ:
             raise GatewayError("Open VPN Dock directly and enter Proxy A in the SOCKS5 field.")
-        args = self.config.argv()
+        launch = self.config.resolve_launch()
         upstream = Upstream.parse(self.config.upstream)
         self.tools = dependencies()
         if (upstream and upstream.host.lower().rstrip(".") in {"127.0.0.1", "localhost"}
@@ -383,7 +627,7 @@ class Gateway:
             raise GatewayError(f"Cannot reserve 127.0.0.1:{self.config.port}: {error.strerror}.") from error
         self.files.callback(self.bridge.server_close)
         self.upstream = self.directory / "proxy.sock"
-        self._start_client(args, stop)
+        self._start_client(launch, stop)
         self._install_kill_switch()
         if upstream:
             self.uplink_processes = start_chained(self, upstream, stop)
@@ -464,15 +708,17 @@ class Gateway:
             return holder, user, net
         return holder, user
 
-    def _start_flatpak_client(self, args, flatpak, stop):
+    def _start_flatpak_client(self, launch, flatpak, stop):
         from .validation import private_flatpak_args, running_flatpak
 
         if self.config.interface != "auto":
             raise GatewayError("Flatpak apps only support local-proxy mode in VPN Dock. Set VPN interface to auto.")
+        if self.config.terminal:
+            raise GatewayError("Flatpak apps cannot use Run in terminal window.")
         executable, app_id, app_index = flatpak
         if running_flatpak(executable, app_id):
             raise GatewayError(f"{app_id} is already running. Close its other windows and retry.")
-        launch_args, direct = private_flatpak_args(args, app_id, app_index)
+        launch_args, direct = private_flatpak_args(launch.argv, app_id, app_index)
         self.output("VPN Dock", f"Starting Flatpak {app_id} in local-proxy mode inside the private network.")
         if direct:
             self.output("VPN Dock", "Launching the Flatpak executable directly instead of delegating over D-Bus.")
@@ -518,7 +764,7 @@ class Gateway:
                 if bus.is_socket():
                     command.extend(("--ro-bind", "/dev/null", str(bus)))
             command.extend((
-                "--chdir", str(self.config.working_directory()), "--",
+                "--chdir", str(launch.directory or self.config.working_directory()), "--",
                 sys.executable, str(ROOT / "flatpak_runner.py"),
                 str(self.desktop_work / "uplink-ready"),
                 str(self.desktop_work / "app-state" / "app.pid"),
@@ -542,30 +788,40 @@ class Gateway:
             for name in ("mnt", "pid")
         )
 
-    def _start_client(self, args, stop):
+    def _start_client(self, launch, stop):
         from .validation import flatpak_target
 
-        if flatpak := flatpak_target(args):
-            self._start_flatpak_client(args, flatpak, stop)
+        if flatpak := flatpak_target(launch.argv):
+            self._start_flatpak_client(launch, flatpak, stop)
             return
 
         from .desktop import (
-            DesktopError, HOME, desktop_keyring, desktop_mounts, desktop_profile, ensure_desktop_icon_alias,
+            DesktopError, HOME, desktop_keyring, desktop_mounts, desktop_profile,
+            ensure_desktop_icon_alias, terminal_command,
         )
 
         _holder, user = self._start_user_namespace(stop)
         read_fd, write_fd = os.pipe()
         stdin = subprocess.DEVNULL
         try:
-            folder = self.config.working_directory() if self.config.directory else HOME
+            folder = launch.directory if launch.directory is not None else HOME
             try:
-                keyring = self.files.enter_context(desktop_keyring(args[0]))
-                profile = self.files.enter_context(desktop_profile(args[0]))
-                ensure_desktop_icon_alias(args[0])
-                mounts = desktop_mounts(self.desktop_work, RESOLVER,
-                                        CHAIN_UPLINK if self.config.upstream else UPLINK,
-                                        working_directory=self.config.directory or None, executable=args[0],
-                                        keyring=keyring, profile=profile)
+                keyring = self.files.enter_context(desktop_keyring(launch.executable))
+                profile = self.files.enter_context(desktop_profile(launch.executable))
+                ensure_desktop_icon_alias(launch.executable)
+                mounts = desktop_mounts(
+                    self.desktop_work, RESOLVER,
+                    CHAIN_UPLINK if self.config.upstream else UPLINK,
+                    working_directory=str(launch.directory) if launch.directory is not None else None,
+                    require_display=self.config.terminal,
+                    executable=launch.executable,
+                    command_args=launch.argv,
+                    keyring=keyring, profile=profile,
+                )
+                run_args = (
+                    terminal_command(launch.argv, working_directory=folder)
+                    if self.config.terminal else launch.argv
+                )
                 if keyring is not None:
                     stdin = keyring.unlock_pipe()
             except DesktopError as error:
@@ -579,7 +835,7 @@ class Gateway:
                 # desktop helpers such as sandboxed image decoders.
                 "--cap-add", "CAP_SETFCAP", "--info-fd", str(write_fd),
                 *mounts, "--chdir", str(folder), "--", sys.executable, str(ROOT / "desktop.py"),
-                str(self.desktop_work / "uplink-ready"), *args,
+                str(self.desktop_work / "uplink-ready"), *run_args,
             ]
             self.client = self._spawn("VPN", command, fds=(user, write_fd,), stdin=stdin)
         except BaseException:
@@ -663,7 +919,9 @@ class Gateway:
             return False
         info = link.get("linkinfo", {})
         kind = info.get("info_kind")
-        return kind == "wireguard" or (kind == "tun" and info.get("info_data", {}).get("type") in {"tun", "tap"})
+        return kind in {"wireguard", "ovpn", "ovpn-dco"} or (
+            kind == "tun" and info.get("info_data", {}).get("type") in {"tun", "tap"}
+        )
 
     def _vpn_identity(self, *, allow_policy=True):
         self._require_alive()

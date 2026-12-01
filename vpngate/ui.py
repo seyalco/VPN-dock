@@ -15,7 +15,10 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
 
 from . import __version__
-from .core import Config, Gateway, GatewayError, SingBoxMissingError, find_sing_box
+from .core import (
+    Config, Gateway, GatewayError, SingBoxMissingError,
+    command_head_tokens, find_sing_box, normalize_terminal_input,
+)
 from .ingress import Upstream
 from .settings import (
     SavedClient, Settings, load_settings, remove_saved_client,
@@ -55,13 +58,30 @@ HELP_SECTIONS = (
         "Supported clients & protocols",
         (
             ("Compatible native clients",
-             "Native Linux .rpm / .deb or standalone Wayland and CLI clients that create a TUN/WireGuard interface, use NetworkManager, or open a local proxy — including Proton VPN, Lantern, NordVPN, OpenVPN, and WireGuard."),
-            ("Proton VPN over an upstream SOCKS5 proxy",
-             "In Proton VPN Settings → Connection, enable \"Use Proton VPN protocols\" (Smart, WireGuard TCP, or Stealth) or choose OpenVPN (TCP). Plain WireGuard (UDP) and OpenVPN (UDP) only work in direct mode (Upstream SOCKS5 empty)."),
+             "Native Linux .rpm / .deb or standalone Wayland and CLI clients that create a TUN/WireGuard interface, use NetworkManager, or open a local proxy — including Proton VPN, Lantern, NordVPN, OpenVPN, wireproxy, sing-box, and WireGuard."),
+            ("CLI commands & terminal mode",
+             "Paste shell commands such as cd /path/to/app && ./wireproxy --config profile.conf or openvpn --config profile.ovpn directly into Terminal command… (single-line or multi-line). VPN Dock supplies no-op /etc/openvpn/update-resolv-conf hooks automatically; turn on Run in terminal window for interactive password prompts or use --auth-user-pass auth.txt."),
+            ("Proton VPN & WireGuard over an upstream SOCKS5 proxy",
+             "In Proton VPN Settings → Connection, enable \"Use Proton VPN protocols\" (Smart, WireGuard TCP, or Stealth) or choose OpenVPN (TCP). WireGuard (wireproxy) and OpenVPN (UDP) automatically use the upstream SOCKS5 proxy when it supports UDP ASSOCIATE; OpenVPN (TCP) (such as Proton .tcp.ovpn) and WireGuard TCP work even over TCP-only SOCKS5 proxies."),
             ("Flatpak local-proxy apps",
              "Standard Flatpak apps that expose a local SOCKS5 or HTTP proxy (such as Carburetor / Tor) work when VPN interface is set to auto. Flatpak apps cannot create TUN/WireGuard interfaces or use NetworkManager because Flatpak's sandbox removes those privileges."),
             ("Unsupported packages",
              "Snap packages, portal wrappers (flatpak-spawn), browser extensions, and X11-only GUI apps are blocked because they cannot safely run inside VPN Dock's isolated namespace."),
+        ),
+    ),
+    (
+        "CLI & terminal VPN guides",
+        (
+            ("wireproxy (WireGuard configs)",
+             "Open Terminal command… and paste either two lines (cd /path/to/WireProxy and ./wireproxy --config \"/path/to/profile.conf\") or a single line (cd /path/to/WireProxy && ./wireproxy --config \"/path/to/profile.conf\"). VPN Dock extracts the cd directory into Working folder, mounts referenced config files read-only inside the sandbox, and detects wireproxy's local SOCKS5 listener automatically with VPN interface set to auto."),
+            ("OpenVPN interactive sign-in (.ovpn)",
+             "Run openvpn --config \"/path/to/profile.ovpn\" with Run in terminal window checked so a private terminal opens inside the sandbox for interactive username/password prompts (such as Proton .tcp.ovpn profiles)."),
+            ("OpenVPN automatic sign-in (--auth-user-pass)",
+             "For unattended startup (with Run in terminal window unchecked), save a 2-line file (line 1: username, line 2: password; lock it with chmod 600 auth.txt) and run openvpn --config \"/path/to/profile.ovpn\" --auth-user-pass \"/path/to/auth.txt\". VPN Dock supplies no-op /etc/openvpn/update-resolv-conf and update-systemd-resolved hooks automatically and recognizes both tun and kernel ovpn DCO interfaces."),
+            ("Upstream SOCKS5: TCP vs UDP (WireGuard & OpenVPN)",
+             "Standard WireGuard servers only speak UDP (not raw TCP on a UDP-only endpoint). When an Upstream SOCKS5 address is set, VPN Dock probes SOCKS5 UDP ASSOCIATE automatically: if supported, wireproxy (WireGuard UDP) and OpenVPN (UDP) traverse Upstream SOCKS5 directly. If your upstream proxy is TCP-only (Activity log shows TCP-only, e.g. Tor or ssh -D), use OpenVPN TCP (.tcp.ovpn), Proton WireGuard TCP / Stealth, or leave Upstream SOCKS5 empty for direct mode."),
+            ("Interactive terminal shell (konsole, kitty, etc.)",
+             "If you launch a terminal emulator directly as your VPN client, use the Folder button to set Working folder to the directory holding your VPN binaries and configs so it is mounted read-only inside the isolated home."),
         ),
     ),
     (
@@ -250,6 +270,14 @@ class Window(Adw.ApplicationWindow):
         )
         self.folder = Gtk.Entry(placeholder_text="Working folder (defaults to home)", hexpand=True)
         self.folder.set_text(self._saved.folder)
+        self.browse_folder = action_button("Folder", "folder-open-symbolic")
+        self.browse_folder.set_tooltip_text("Choose working folder")
+        self.browse_folder.connect("clicked", self._browse_folder)
+        self.run_in_terminal = Gtk.CheckButton(label="Run in terminal window")
+        self.run_in_terminal.set_active(self._saved.terminal)
+        self.run_in_terminal.set_tooltip_text(
+            "Open a terminal window inside the private network for interactive CLI VPNs"
+        )
         self.interface = Gtk.Entry(text=self._saved.interface, hexpand=True, max_length=15)
         self.interface.add_css_class("dock-code")
         self.port = Gtk.SpinButton.new_with_range(1024, 65535, 1)
@@ -263,7 +291,7 @@ class Window(Adw.ApplicationWindow):
         self.upstream.set_text(self._saved.upstream)
         upstream_field = stack(
             label("Upstream SOCKS5 (optional)", "field-name"),
-            self.upstream, label("Leave empty for direct access. A SOCKS5 uplink carries TCP and DNS.",
+            self.upstream, label("Leave empty for direct access. A SOCKS5 uplink carries TCP, DNS, and UDP when supported.",
                                  "dock-muted", wrap=True), spacing=6,
         )
         client_title = label("VPN client", "section-title")
@@ -272,7 +300,8 @@ class Window(Adw.ApplicationWindow):
         compatibility.connect("clicked", self._compatibility)
         config = stack(
             row(client_title, compatibility, spacing=8), self.command,
-            row(self.installed, self.browse, self.terminal, spacing=8), self.saved_box, self.folder,
+            row(self.installed, self.browse, self.terminal, spacing=8), self.saved_box,
+            row(self.folder, self.browse_folder, spacing=8), self.run_in_terminal,
             row(interface_field, port_field, spacing=12), upstream_field, spacing=10,
         )
         self.config = config
@@ -347,7 +376,7 @@ class Window(Adw.ApplicationWindow):
             return
         help_window = Adw.Window(
             title="VPN Dock Help", transient_for=self, modal=True,
-            default_width=560, default_height=620,
+            default_width=600, default_height=660,
         )
         help_window.add_css_class("vpn-dock")
         help_header = Adw.HeaderBar(show_end_title_buttons=True)
@@ -363,6 +392,7 @@ class Window(Adw.ApplicationWindow):
             item_widgets = []
             for lead, detail in items:
                 item = Gtk.Label(xalign=0, wrap=True)
+                item.set_selectable(True)
                 item.set_markup(
                     f"<b>{GLib.markup_escape_text(lead)}:</b> {GLib.markup_escape_text(detail)}"
                 )
@@ -441,10 +471,7 @@ class Window(Adw.ApplicationWindow):
         return self._desktop_icons
 
     def _lookup_client_metadata(self, command):
-        try:
-            tokens = shlex.split(command)
-        except ValueError:
-            tokens = command.split()
+        tokens = command_head_tokens(command)
         if not tokens:
             return "", ""
         try:
@@ -479,14 +506,16 @@ class Window(Adw.ApplicationWindow):
             self.saved_box.append(pill)
 
     def _select_saved_client(self, _, item):
-        self._save_client(item.command, item.folder, name=item.name, icon=item.icon)
+        self._save_client(
+            item.command, item.folder, name=item.name, icon=item.icon, terminal=item.terminal,
+        )
 
     def _remove_saved_client(self, _, command):
         self._saved_clients = remove_saved_client(self._saved_clients, command)
         self._rebuild_saved_clients()
         self._persist_settings()
 
-    def _record_saved_client(self, command, folder, *, name=None, icon=None):
+    def _record_saved_client(self, command, folder, *, name=None, icon=None, terminal=None):
         cleaned = command.strip()
         if not cleaned:
             return
@@ -498,9 +527,14 @@ class Window(Adw.ApplicationWindow):
                 entry_name = fallback_name
             if not entry_icon:
                 entry_icon = fallback_icon
+        entry_terminal = self.run_in_terminal.get_active() if terminal is None else bool(terminal)
         self._saved_clients = upsert_saved_client(
             self._saved_clients,
-            SavedClient(name=entry_name, command=cleaned, folder=folder, icon=entry_icon),
+            SavedClient(
+                name=entry_name, command=cleaned, folder=folder,
+                icon=entry_icon, terminal=entry_terminal,
+            ),
+            terminal=entry_terminal,
         )
         self._rebuild_saved_clients()
 
@@ -515,6 +549,7 @@ class Window(Adw.ApplicationWindow):
             port=self.port.get_value_as_int(),
             upstream=upstream,
             saved_clients=self._saved_clients,
+            terminal=self.run_in_terminal.get_active(),
         )
         if updated != self._saved:
             try:
@@ -524,30 +559,40 @@ class Window(Adw.ApplicationWindow):
             else:
                 self._saved = updated
 
-    def _save_client(self, command, folder, *, name=None, icon=None):
+    def _save_client(self, command, folder, *, name=None, icon=None, terminal=None):
         self.command.set_text(command)
         self.folder.set_text(folder)
+        tokens = command_head_tokens(command)
         try:
-            tokens = shlex.split(command)
             is_flatpak = flatpak_target(tokens) is not None
         except ValueError:
             is_flatpak = False
-        if is_flatpak and self.interface.get_text().strip() != "auto":
-            self.interface.set_text("auto")
-        self._record_saved_client(command, folder, name=name, icon=icon)
+        if is_flatpak:
+            if self.interface.get_text().strip() != "auto":
+                self.interface.set_text("auto")
+            self.run_in_terminal.set_active(False)
+            effective_terminal = False
+        else:
+            if terminal is not None:
+                self.run_in_terminal.set_active(bool(terminal))
+            effective_terminal = self.run_in_terminal.get_active()
+        self._record_saved_client(
+            command, folder, name=name, icon=icon, terminal=effective_terminal,
+        )
         self._persist_settings()
         if self._state == "error":
             self._set_status("idle", "Idle", "VPN client selected. Start when ready.")
 
-    def _apply_client(self, command, folder):
+    def _apply_client(self, command, folder, *, terminal=None):
+        use_terminal = self.run_in_terminal.get_active() if terminal is None else bool(terminal)
         try:
-            Config(command, "auto", 1089, folder).argv()
+            Config(command, "auto", 1089, folder, terminal=use_terminal).resolve_launch()
         except SandboxedPackageError as error:
             self.show_error_dialog("Choose a native VPN client", error)
         except (GatewayError, ValueError, OSError) as error:
             self._set_status("error", "Cannot use this launcher", str(error))
         else:
-            self._save_client(command, folder)
+            self._save_client(command, folder, terminal=use_terminal)
 
     def _apply_desktop(self, app):
         try:
@@ -557,9 +602,8 @@ class Window(Adw.ApplicationWindow):
                     if not arg.startswith("%") and arg not in ("@@", "@@u")]
             directory = app.get_string("Path") or ""
             command = shlex.join(args)
-            Config(command, "auto", 1089, directory).argv()
-            if app.get_boolean("Terminal"):
-                raise GatewayError("This launcher needs an interactive terminal.")
+            needs_terminal = bool(app.get_boolean("Terminal"))
+            Config(command, "auto", 1089, directory, terminal=needs_terminal).resolve_launch()
         except SandboxedPackageError as error:
             self.show_error_dialog("Choose a native VPN client", error)
         except (GatewayError, ValueError, OSError) as error:
@@ -569,7 +613,28 @@ class Window(Adw.ApplicationWindow):
             icon = app.get_string("Icon") or ""
             if not icon and (gicon := app.get_icon()) is not None:
                 icon = gicon.to_string() or ""
-            self._save_client(command, directory, name=name, icon=icon)
+            self._save_client(command, directory, name=name, icon=icon, terminal=needs_terminal)
+
+    def _choose_folder(self, parent, on_selected, initial=""):
+        dialog = Gtk.FileChooserNative(
+            title="Choose working folder", transient_for=parent,
+            action=Gtk.FileChooserAction.SELECT_FOLDER, accept_label="Choose", cancel_label="Cancel",
+        )
+        candidate = Path(initial).expanduser() if initial else None
+        if candidate and candidate.is_dir():
+            dialog.set_current_folder(Gio.File.new_for_path(str(candidate)))
+
+        def response(chooser, result):
+            file = chooser.get_file() if result == Gtk.ResponseType.ACCEPT else None
+            chooser.destroy()
+            if file is not None and (path := file.get_path()):
+                on_selected(path)
+
+        dialog.connect("response", response)
+        dialog.show()
+
+    def _browse_folder(self, *_):
+        self._choose_folder(self, self.folder.set_text, self.folder.get_text().strip())
 
     def _browse_executable(self, *_):
         dialog = Gtk.FileChooserNative(
@@ -592,19 +657,48 @@ class Window(Adw.ApplicationWindow):
         dialog.show()
 
     def _terminal_command(self, *_):
-        dialog = Adw.MessageDialog(transient_for=self, heading="Terminal command",
-                                   body="Enter an executable and arguments, and the folder to run it in.")
-        command = Gtk.Entry(text=self.command.get_text(), placeholder_text="./myapp --config profile.conf")
-        folder = Gtk.Entry(text=self.folder.get_text() or str(Path.home()), placeholder_text="Working folder")
-        dialog.set_extra_child(stack(command, folder, spacing=8))
+        dialog = Adw.MessageDialog(
+            transient_for=self, heading="Terminal command",
+            body="Enter or paste a command (including optional leading cd /folder lines or &&), and choose its working folder.",
+        )
+        buffer = Gtk.TextBuffer()
+        buffer.set_text(self.command.get_text())
+        command_view = Gtk.TextView(
+            buffer=buffer, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            left_margin=8, right_margin=8, top_margin=6, bottom_margin=6, accepts_tab=False,
+        )
+        command_scroll = Gtk.ScrolledWindow(
+            child=command_view, min_content_height=72, min_content_width=420,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+        )
+        command_scroll.add_css_class("dock-code")
+        command_scroll.add_css_class("terminal-command-view")
+        folder = Gtk.Entry(
+            text=self.folder.get_text(),
+            placeholder_text="Working folder (optional; extracted from cd if used)",
+            hexpand=True,
+        )
+        browse_dir = action_button("Browse", "folder-open-symbolic")
+        browse_dir.set_tooltip_text("Choose working folder")
+        browse_dir.connect("clicked", lambda *_: self._choose_folder(dialog, folder.set_text, folder.get_text().strip()))
+        terminal_check = Gtk.CheckButton(label="Run in terminal window")
+        terminal_check.set_active(self.run_in_terminal.get_active())
+        dialog.set_extra_child(stack(command_scroll, row(folder, browse_dir, spacing=8), terminal_check, spacing=8))
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("use", "Use command")
         dialog.set_default_response("use")
-        command.set_activates_default(True)
 
         def respond(_, response):
-            if response == "use":
-                self._apply_client(command.get_text(), folder.get_text())
+            if response != "use":
+                return
+            raw_command = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
+            raw_folder = folder.get_text().strip()
+            try:
+                cleaned_command, effective_folder = normalize_terminal_input(raw_command, raw_folder)
+            except (GatewayError, ValueError, OSError) as error:
+                self._set_status("error", "Cannot use this launcher", str(error))
+                return
+            self._apply_client(cleaned_command, effective_folder, terminal=terminal_check.get_active())
 
         dialog.connect("response", respond)
         dialog.present()
@@ -672,8 +766,9 @@ class Window(Adw.ApplicationWindow):
                 command=command, interface=self.interface.get_text().strip() or "auto",
                 port=self.port.get_value_as_int(), directory=self.folder.get_text(),
                 upstream=self.upstream.get_text().strip(),
+                terminal=self.run_in_terminal.get_active(),
             )
-            config.argv()
+            config.resolve_launch()
             Upstream.parse(config.upstream)
         except SandboxedPackageError as error:
             self.show_error_dialog("Choose a native VPN client", error)
@@ -684,7 +779,7 @@ class Window(Adw.ApplicationWindow):
         except (GatewayError, ValueError, OSError) as error:
             self._set_status("error", "Check settings", str(error))
             return
-        self._record_saved_client(command, config.directory)
+        self._record_saved_client(command, config.directory, terminal=config.terminal)
         self._persist_settings()
         self._ready_once = False
         waiting = ("Waiting for a VPN interface or a client-owned local proxy." if config.interface == "auto"

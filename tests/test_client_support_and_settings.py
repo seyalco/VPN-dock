@@ -457,8 +457,8 @@ class DesktopSupportTest(unittest.TestCase):
                 core.Config(command="/bin/true", interface=iface, port=1089).argv()
 
     def test_version_and_help_sections_cover_clients_and_protocols(self):
-        self.assertEqual(__version__, "0.9.0")
-        self.assertGreaterEqual(len(ui.HELP_SECTIONS), 4)
+        self.assertEqual(__version__, "0.9.1")
+        self.assertGreaterEqual(len(ui.HELP_SECTIONS), 5)
         rendered = "\n".join(
             f"{title}\n" + "\n".join(f"{lead}: {detail}" for lead, detail in items)
             for title, items in ui.HELP_SECTIONS
@@ -472,6 +472,14 @@ class DesktopSupportTest(unittest.TestCase):
             "Carburetor",
             "Flatpak",
             "~/.config/vpndock/",
+            "wireproxy",
+            "openvpn",
+            "--auth-user-pass",
+            "chmod 600",
+            "update-resolv-conf",
+            "UDP ASSOCIATE",
+            "Run in terminal window",
+            ".tcp.ovpn",
         ):
             self.assertIn(expected, rendered)
 

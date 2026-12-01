@@ -48,11 +48,39 @@ def owned_by_app(pid, root):
     return False
 
 
+def _loopback_ipv4_host(raw_host, port_text, metadata):
+    try:
+        port = int(port_text)
+    except ValueError:
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    v6only = re.search(r"\bv6only:1\b", metadata) is not None
+    if raw_host == "*":
+        return None if v6only else ("127.0.0.1", port)
+    host = raw_host[1:-1] if raw_host.startswith("[") and raw_host.endswith("]") else raw_host
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv4Address):
+        if addr.is_loopback or addr.is_unspecified:
+            return ("127.0.0.1" if addr.is_unspecified else str(addr), port)
+        return None
+    if (mapped := addr.ipv4_mapped) is not None:
+        if mapped.is_loopback or mapped.is_unspecified:
+            return ("127.0.0.1" if mapped.is_unspecified else str(mapped), port)
+        return None
+    if addr.is_unspecified and not v6only:
+        return ("127.0.0.1", port)
+    return None
+
+
 def listeners(marker, ss):
     root = app_pid(marker)
     if root is None:
         return []
-    result = subprocess.run([ss, "-H", "-4", "-lntpe"], capture_output=True,
+    result = subprocess.run([ss, "-H", "-lntpe"], capture_output=True,
                             text=True, timeout=1, check=True)
     found = set()
     for line in result.stdout.splitlines():
@@ -60,17 +88,11 @@ def listeners(marker, ss):
         if len(fields) != 6:
             continue
         raw_host, _, port = fields[3].rpartition(":")
-        host = "0.0.0.0" if raw_host == "*" else raw_host
+        endpoint = _loopback_ipv4_host(raw_host, port, fields[5])
         inode = re.search(r"\bino:(\d+)", fields[5])
         owners = {int(pid) for pid in re.findall(r"\bpid=(\d+),fd=", fields[5])}
-        try:
-            addr = ipaddress.IPv4Address(host)
-            valid = (addr.is_loopback or addr.is_unspecified) and 1 <= int(port) <= 65535
-        except ValueError:
-            continue
-        if valid and inode and owners and all(owned_by_app(pid, root) for pid in owners):
-            normalized_host = "127.0.0.1" if addr.is_unspecified else str(addr)
-            found.add((normalized_host, int(port), int(inode[1])))
+        if endpoint and inode and owners and all(owned_by_app(pid, root) for pid in owners):
+            found.add((*endpoint, int(inode[1])))
     return sorted(found)
 
 

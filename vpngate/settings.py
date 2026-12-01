@@ -5,10 +5,9 @@ import json
 import os
 from pathlib import Path
 import secrets
-import shlex
 import stat
 
-from .core import GatewayError
+from .core import GatewayError, display_command_name
 from .ingress import Upstream
 
 SAVED_CLIENT_LIMIT = 12
@@ -20,6 +19,7 @@ class SavedClient:
     command: str
     folder: str = ""
     icon: str = ""
+    terminal: bool = False
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,7 @@ class Settings:
     port: int = 1089
     upstream: str = ""
     saved_clients: tuple[SavedClient, ...] = ()
+    terminal: bool = False
 
 
 def settings_path() -> Path:
@@ -56,14 +57,17 @@ def upsert_saved_client(
     item: SavedClient,
     *,
     limit: int = SAVED_CLIENT_LIMIT,
+    terminal: bool | None = None,
 ) -> tuple[SavedClient, ...]:
     """Insert or move a saved VPN client to the front, preserving icon/name fallbacks."""
     command = item.command.strip()
     if not command:
         return tuple(clients)[:limit]
-    name = item.name.strip()
+    raw_name = item.name.strip()
+    name = raw_name
     icon = item.icon.strip()
     folder = item.folder
+    existing_terminal = False
     others = []
     for existing in clients:
         if existing.command.strip() == command:
@@ -73,15 +77,18 @@ def upsert_saved_client(
                 icon = existing.icon
             if not folder:
                 folder = existing.folder
+            existing_terminal = existing.terminal
         else:
             others.append(existing)
     if not name:
-        try:
-            tokens = shlex.split(command)
-            name = Path(tokens[0]).name if tokens else command
-        except ValueError:
-            name = Path(command.split()[0]).name or command
-    entry = SavedClient(name=name, command=command, folder=folder, icon=icon)
+        name = display_command_name(command) or command
+    resolved_terminal = (
+        bool(terminal) if terminal is not None
+        else (existing_terminal if not raw_name and not item.terminal else bool(item.terminal))
+    )
+    entry = SavedClient(
+        name=name, command=command, folder=folder, icon=icon, terminal=resolved_terminal,
+    )
     return (entry, *others)[:limit]
 
 
@@ -103,6 +110,7 @@ def _load_saved_clients(raw) -> tuple[SavedClient, ...]:
         name = item.get("name")
         folder = item.get("folder", "")
         icon = item.get("icon", "")
+        raw_terminal = item.get("terminal", False)
         if not (isinstance(command, str) and isinstance(name, str)):
             continue
         command = command.strip()
@@ -115,6 +123,7 @@ def _load_saved_clients(raw) -> tuple[SavedClient, ...]:
             command=command,
             folder=folder if isinstance(folder, str) else "",
             icon=icon.strip() if isinstance(icon, str) else "",
+            terminal=raw_terminal if isinstance(raw_terminal, bool) else False,
         ))
         if len(clients) >= SAVED_CLIENT_LIMIT:
             break
@@ -146,6 +155,7 @@ def load_settings() -> Settings:
     )
     raw_upstream = data.get("upstream")
     upstream = sanitize_upstream(raw_upstream) if isinstance(raw_upstream, str) else ""
+    raw_terminal = data.get("terminal", False)
     return Settings(
         command=command if isinstance(command, str) else "",
         folder=folder if isinstance(folder, str) else "",
@@ -153,6 +163,7 @@ def load_settings() -> Settings:
         port=port,
         upstream="" if upstream is None else upstream,
         saved_clients=_load_saved_clients(data.get("saved_clients")),
+        terminal=raw_terminal if isinstance(raw_terminal, bool) else False,
     )
 
 
@@ -175,6 +186,7 @@ def save_settings(settings: Settings) -> None:
         "interface": settings.interface,
         "port": settings.port,
         "upstream": upstream,
+        "terminal": bool(settings.terminal),
         "saved_clients": [asdict(client) for client in settings.saved_clients[:SAVED_CLIENT_LIMIT]],
     }
     temporary = parent / f".settings-{secrets.token_hex(8)}.tmp"
