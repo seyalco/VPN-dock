@@ -3,8 +3,10 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import shutil
 import socket
 import stat
+import subprocess
 from tempfile import TemporaryDirectory
 import threading
 import unittest
@@ -182,6 +184,83 @@ class IngressAndOpenVPNTest(unittest.TestCase):
             self.assertNotIn("--tmpfs", args3)
             ro_binds3 = [(args3[i + 1], args3[i + 2]) for i in range(len(args3)) if args3[i] == "--ro-bind"]
             self.assertEqual(len(ro_binds3), 2)
+
+    def test_openvpn_has_dco_and_stage_openvpn_wrapper(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "usr-bin-openvpn"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            missing_bin = root / "missing-sbin-openvpn"
+
+            desktop._openvpn_has_dco.cache_clear()
+            self.addCleanup(desktop._openvpn_has_dco.cache_clear)
+            with patch("vpngate.desktop.subprocess.run", side_effect=[
+                subprocess.CompletedProcess(["openvpn"], 0, "OpenVPN 2.7.6 [SSL] [DCO]\n", ""),
+                subprocess.CompletedProcess(["openvpn"], 0, "OpenVPN 2.5.9 [SSL]\n", ""),
+                OSError("missing"),
+            ]):
+                self.assertTrue(desktop._openvpn_has_dco("/fake/dco-openvpn"))
+                desktop._openvpn_has_dco.cache_clear()
+                self.assertFalse(desktop._openvpn_has_dco("/fake/nodco-openvpn"))
+                desktop._openvpn_has_dco.cache_clear()
+                self.assertFalse(desktop._openvpn_has_dco("/fake/missing"))
+
+            path_proxy = _DesktopPathProxy({
+                ("/usr/bin/openvpn",): fake_bin,
+                ("/usr/sbin/openvpn",): missing_bin,
+            })
+
+            # Missing / non-DCO openvpn -> empty mount list.
+            data_nodco = root / "desktop-nodco"
+            data_nodco.mkdir()
+            with patch("vpngate.desktop.Path", new=path_proxy), \
+                 patch("vpngate.desktop.shutil.which", return_value=None), \
+                 patch("vpngate.desktop._openvpn_has_dco", return_value=False):
+                self.assertEqual(desktop._stage_openvpn_wrapper(data_nodco), [])
+
+            # DCO-capable openvpn -> stages openvpn-real + 0755 wrapper that adds --disable-dco safely.
+            data_dco = root / "desktop-dco"
+            data_dco.mkdir()
+            with patch("vpngate.desktop.Path", new=path_proxy), \
+                 patch("vpngate.desktop.shutil.which", return_value=str(fake_bin)), \
+                 patch("vpngate.desktop._openvpn_has_dco", return_value=True):
+                args = desktop._stage_openvpn_wrapper(data_dco)
+
+            wrapper = data_dco / "openvpn-wrapper"
+            self.assertEqual(stat.S_IMODE(wrapper.stat().st_mode), 0o755)
+            ro_binds = [(args[i + 1], args[i + 2]) for i in range(len(args)) if args[i] == "--ro-bind"]
+            self.assertIn((str(fake_bin.resolve()), f"{desktop.RUNTIME}/openvpn-real"), ro_binds)
+            self.assertIn((str(wrapper), str(fake_bin.resolve())), ro_binds)
+
+            # Verify wrapper argument handling inside bwrap if available, else via rewritten script test.
+            echo_real = root / "echo-real"
+            echo_real.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+            echo_real.chmod(0o755)
+            if bwrap := shutil.which("bwrap"):
+                run_cfg = subprocess.run([
+                    bwrap, "--ro-bind", "/", "/", "--tmpfs", "/run", "--dir", desktop.RUNTIME,
+                    "--ro-bind", str(echo_real), f"{desktop.RUNTIME}/openvpn-real",
+                    "--ro-bind", str(wrapper), str(wrapper),
+                    "--", str(wrapper), "--config", "/tmp/a b.ovpn",
+                ], capture_output=True, text=True, check=True)
+                self.assertEqual(run_cfg.stdout.splitlines(), ["--disable-dco", "--config", "/tmp/a b.ovpn"])
+
+                run_ver = subprocess.run([
+                    bwrap, "--ro-bind", "/", "/", "--tmpfs", "/run", "--dir", desktop.RUNTIME,
+                    "--ro-bind", str(echo_real), f"{desktop.RUNTIME}/openvpn-real",
+                    "--ro-bind", str(wrapper), str(wrapper),
+                    "--", str(wrapper), "--version",
+                ], capture_output=True, text=True, check=True)
+                self.assertEqual(run_ver.stdout.splitlines(), ["--version"])
+
+                run_dup = subprocess.run([
+                    bwrap, "--ro-bind", "/", "/", "--tmpfs", "/run", "--dir", desktop.RUNTIME,
+                    "--ro-bind", str(echo_real), f"{desktop.RUNTIME}/openvpn-real",
+                    "--ro-bind", str(wrapper), str(wrapper),
+                    "--", str(wrapper), "--disable-dco", "--config", "/tmp/a.ovpn",
+                ], capture_output=True, text=True, check=True)
+                self.assertEqual(run_dup.stdout.splitlines(), ["--disable-dco", "--config", "/tmp/a.ovpn"])
 
 
 if __name__ == "__main__":

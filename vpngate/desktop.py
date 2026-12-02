@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
+import functools
 import hashlib
 from html import escape
 from ipaddress import IPv4Address
@@ -488,6 +489,60 @@ def _stage_openvpn_scripts(data):
     return args
 
 
+@functools.lru_cache(maxsize=8)
+def _openvpn_has_dco(executable_path):
+    """Return True if the installed OpenVPN binary includes Data Channel Offload."""
+    try:
+        result = subprocess.run(
+            [executable_path, "--version"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "[DCO]" in (result.stdout + result.stderr)
+
+
+def _stage_openvpn_wrapper(data):
+    """Wrap DCO-capable OpenVPN binaries inside the sandbox so TUN works without host CAP_NET_ADMIN."""
+    candidates = [shutil.which("openvpn", path=SYSTEM_PATH), "/usr/bin/openvpn", "/usr/sbin/openvpn"]
+    seen = set()
+    targets = []
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            resolved = Path(candidate).resolve(strict=True)
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if resolved.is_file() and os.access(resolved, os.X_OK) and _openvpn_has_dco(str(resolved)):
+            targets.append(resolved)
+    if not targets:
+        return []
+
+    args = []
+    for index, target in enumerate(targets):
+        real_path = f"{RUNTIME}/openvpn-real" if len(targets) == 1 else f"{RUNTIME}/openvpn-real-{index}"
+        wrapper = data / ("openvpn-wrapper" if len(targets) == 1 else f"openvpn-wrapper-{index}")
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "for arg in \"$@\"; do\n"
+            "    case \"$arg\" in\n"
+            "        --disable-dco|--help|-h|--version|--show-*|--genkey|--mktun|--rmtun)\n"
+            f"            exec {shlex.quote(real_path)} \"$@\"\n"
+            "            ;;\n"
+            "    esac\n"
+            "done\n"
+            f"exec {shlex.quote(real_path)} --disable-dco \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        args.extend(("--ro-bind", str(target), real_path, "--ro-bind", str(wrapper), str(target)))
+    return args
+
+
 def _extract_command_path_candidates(command_args, working_directory, home):
     """Collect candidate (raw_path, base_directory) pairs from CLI arguments or shell scripts."""
     if not command_args:
@@ -830,6 +885,7 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
                 args.extend(("--tmpfs", resolved))
     args.extend(_stage_nm_vpn_plugins(data))
     args.extend(_stage_openvpn_scripts(data))
+    args.extend(_stage_openvpn_wrapper(data))
 
     environment = {
         "HOME": HOME,

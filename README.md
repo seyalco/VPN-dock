@@ -38,9 +38,9 @@ Grab the package for your system from the [**Releases page**](https://github.com
 
 | Distribution | File to download | Install & run |
 | :--- | :--- | :--- |
-| **Debian / Ubuntu / Linux Mint** | `vpndock_0.9.1-1_amd64.deb` | `sudo apt install ./vpndock_0.9.1-1_amd64.deb` *(adds to app menu)* |
-| **Fedora / RHEL / openSUSE** | `vpndock-0.9.1-1.x86_64.rpm` | `sudo dnf install ./vpndock-0.9.1-1.x86_64.rpm` *(adds to app menu)* |
-| **Any Linux x86-64 (Portable)** | `VPN-Dock-0.9.1-linux-x86_64` | `chmod +x VPN-Dock-0.9.1-linux-x86_64 && ./VPN-Dock-0.9.1-linux-x86_64` |
+| **Debian / Ubuntu / Linux Mint** | `vpndock_0.9.2-1_amd64.deb` | `sudo apt install ./vpndock_0.9.2-1_amd64.deb` *(adds to app menu)* |
+| **Fedora / RHEL / openSUSE** | `vpndock-0.9.2-1.x86_64.rpm` | `sudo dnf install ./vpndock-0.9.2-1.x86_64.rpm` *(adds to app menu)* |
+| **Any Linux x86-64 (Portable)** | `VPN-Dock-0.9.2-linux-x86_64` | `chmod +x VPN-Dock-0.9.2-linux-x86_64 && ./VPN-Dock-0.9.2-linux-x86_64` |
 
 ---
 
@@ -117,7 +117,7 @@ VPNDOCK_SING_BOX=/path/to/sing-box /usr/bin/python3 tests/integration.py
 
 # Build single-file portable + .deb + .rpm
 ./packaging/make-portable.sh --engine /path/to/sing-box --engine-license /path/to/LICENSE \
-  --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 /tmp/VPN-Dock-0.9.1-linux-x86_64
+  --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 /tmp/VPN-Dock-0.9.2-linux-x86_64
 /usr/bin/python3 packaging/make-packages.py --engine /path/to/sing-box --engine-license /path/to/LICENSE \
   --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 --output-dir /tmp
 ```
