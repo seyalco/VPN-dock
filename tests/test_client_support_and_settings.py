@@ -281,8 +281,13 @@ class DesktopSupportTest(unittest.TestCase):
         exe = self._make_exec(self.root / "bin/myvpn")
         with desktop_profile(str(exe)) as profile:
             for directory in (profile.root, profile.client, profile.config, profile.data,
-                              profile.data / "keyrings", profile.state, profile.system):
+                              profile.data / "keyrings", profile.state, profile.system, profile.cache):
                 self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(profile.machine_id.stat().st_mode), 0o600)
+            first_machine_id = profile.machine_id.read_text(encoding="utf-8")
+            self.assertRegex(first_machine_id, r"^[0-9a-f]{32}\n$")
+            if Path("/etc/machine-id").is_file():
+                self.assertNotEqual(first_machine_id, Path("/etc/machine-id").read_text(encoding="utf-8"))
             (profile.data / "prefs.json").write_text('{"onboarded": true}', encoding="utf-8")
             with self.assertRaisesRegex(DesktopError, "in use by another VPN Dock session"):
                 with desktop_profile(str(exe)):
@@ -290,6 +295,22 @@ class DesktopSupportTest(unittest.TestCase):
 
         with desktop_profile(str(exe)) as profile_again:
             self.assertEqual((profile_again.data / "prefs.json").read_text(encoding="utf-8"), '{"onboarded": true}')
+            self.assertEqual(profile_again.machine_id.read_text(encoding="utf-8"), first_machine_id)
+
+        # Pre-existing legacy profiles without machine-id or cache upgrade cleanly.
+        legacy_exe = self._make_exec(self.root / "bin/legacyvpn")
+        with desktop_profile(str(legacy_exe)) as legacy:
+            legacy_mid = legacy.machine_id
+            legacy_cache = legacy.cache
+        legacy_mid.unlink()
+        legacy_cache.rmdir()
+        with desktop_profile(str(legacy_exe)) as upgraded:
+            self.assertTrue(upgraded.cache.is_dir())
+            self.assertEqual(stat.S_IMODE(upgraded.machine_id.stat().st_mode), 0o600)
+
+        other_exe = self._make_exec(self.root / "bin/othervpn")
+        with desktop_profile(str(other_exe)) as other_profile:
+            self.assertNotEqual(other_profile.machine_id.read_text(encoding="utf-8"), first_machine_id)
 
     def test_desktop_mounts_with_profile_keyring_and_clients(self):
         bin_dir = self.root / "bin"
@@ -321,7 +342,12 @@ class DesktopSupportTest(unittest.TestCase):
                 binds = _pair_args(args, "--bind")
                 self.assertIn((str(profile.config), f"{HOME}/config"), binds)
                 self.assertIn((str(profile.data), f"{HOME}/data"), binds)
+                self.assertIn((str(profile.cache), f"{HOME}/cache"), binds)
                 self.assertIn((str(profile.state), f"{HOME}/state"), binds)
+                self.assertEqual(
+                    (work1 / "desktop/machine-id").read_text(encoding="utf-8"),
+                    profile.machine_id.read_text(encoding="utf-8"),
+                )
                 self.assertIn((str(keyring.data), f"{HOME}/data/keyrings"), binds)
                 self.assertLess(
                     binds.index((str(profile.data), f"{HOME}/data")),
@@ -457,7 +483,7 @@ class DesktopSupportTest(unittest.TestCase):
                 core.Config(command="/bin/true", interface=iface, port=1089).argv()
 
     def test_version_and_help_sections_cover_clients_and_protocols(self):
-        self.assertEqual(__version__, "0.9.2")
+        self.assertEqual(__version__, "0.10.0")
         self.assertGreaterEqual(len(ui.HELP_SECTIONS), 5)
         rendered = "\n".join(
             f"{title}\n" + "\n".join(f"{lead}: {detail}" for lead, detail in items)
@@ -470,6 +496,7 @@ class DesktopSupportTest(unittest.TestCase):
             "Lantern",
             "NordVPN",
             "Carburetor",
+            "v2rayN",
             "Flatpak",
             "~/.config/vpndock/",
             "wireproxy",
@@ -481,6 +508,7 @@ class DesktopSupportTest(unittest.TestCase):
             "UDP ASSOCIATE",
             "Run in terminal window",
             ".tcp.ovpn",
+            "machine-id",
         ):
             self.assertIn(expected, rendered)
 

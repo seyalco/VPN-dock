@@ -1,0 +1,368 @@
+"""Tests for built-in WireGuard .conf, 1-click OpenVPN auth, 5-category catalog, and UI."""
+
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from vpngate import catalog, core, desktop, openvpn_config, settings, wireguard
+
+_VALID_KEY_A = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+_VALID_KEY_B = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+_VALID_KEY_C = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
+
+
+def _find_test_sing_box() -> str | None:
+    try:
+        return core.find_sing_box()
+    except core.SingBoxMissingError:
+        alt = Path.home() / ".local/lib/antigravity-network/sing-box"
+        if alt.is_file() and os.access(alt, os.X_OK):
+            return str(alt)
+        return None
+
+
+class _FakeDesktopEntry:
+    def __init__(
+        self,
+        *,
+        app_id="",
+        name="",
+        exec_line="",
+        icon="",
+        path="",
+        show=True,
+        nodisplay=False,
+        hidden=False,
+        terminal=False,
+        fields=None,
+    ):
+        self._id = app_id
+        self._name = name
+        self._show = show
+        self._fields = {
+            "Exec": exec_line,
+            "Icon": icon,
+            "Path": path,
+            **(fields or {}),
+        }
+        self._bools = {"NoDisplay": nodisplay, "Hidden": hidden, "Terminal": terminal}
+
+    def should_show(self):
+        return self._show
+
+    def get_id(self):
+        return self._id
+
+    def get_display_name(self):
+        return self._name
+
+    def get_string(self, key):
+        return self._fields.get(key, "")
+
+    def get_boolean(self, key):
+        return bool(self._bools.get(key, False))
+
+    def get_icon(self):
+        return None
+
+    def get_filename(self):
+        return self._fields.get("_filename")
+
+
+class WireGuardEngineTest(unittest.TestCase):
+    def test_parse_wireproxy_style_and_multipeer_configs_and_singbox_check(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wg_conf = root / "wg-NL.conf"
+            wg_conf.write_text(
+                "[Interface]\n"
+                "# Bouncing = 6\n"
+                f"PrivateKey = {_VALID_KEY_A} ; inline comment\n"
+                "Address = 10.2.0.2, fc00::2\n"
+                "DNS = 10.2.0.1, search.example\n"
+                "\n"
+                "[Peer]\n"
+                f"PublicKey = {_VALID_KEY_B}\n"
+                f"PresharedKey = {_VALID_KEY_C}\n"
+                "AllowedIPs = 0.0.0.0/0, ::/0\n"
+                "Endpoint = 89.105.214.199:51820\n"
+                "PersistentKeepalive = 25\n"
+                "Reserved = 1, 2, 3\n"
+                "\n"
+                "[Socks5]\n"
+                "BindAddress = 127.0.0.1:1091\n",
+                encoding="utf-8",
+            )
+            profile = wireguard.parse_wireguard_config(wg_conf)
+            self.assertEqual(profile.addresses, ("10.2.0.2/32", "fc00::2/128"))
+            self.assertEqual(profile.dns, ("10.2.0.1",))
+            self.assertEqual(profile.mtu, wireguard.DEFAULT_WG_MTU)
+            self.assertEqual(len(profile.peers), 1)
+            self.assertEqual(profile.peers[0].endpoint_host, "89.105.214.199")
+            self.assertEqual(profile.peers[0].endpoint_port, 51820)
+            self.assertEqual(profile.peers[0].reserved, (1, 2, 3))
+            self.assertIn("89.105.214.199:51820", wireguard.summarize_wireguard_profile(profile))
+
+            sb_cfg = wireguard.build_singbox_wireguard_config(profile)
+            self.assertEqual(sb_cfg["inbounds"][0]["listen_port"], wireguard.WG_PROXY_PORT)
+            self.assertEqual(sb_cfg["endpoints"][0]["type"], "wireguard")
+            self.assertEqual(sb_cfg["endpoints"][0]["mtu"], wireguard.DEFAULT_WG_MTU)
+            self.assertFalse(any(srv.get("tag") == "bootstrap-dns" for srv in sb_cfg["dns"]["servers"]))
+
+            # Domain endpoint + base64 Reserved on Interface + IPv6 literal peer
+            domain_conf = root / "domain.conf"
+            domain_conf.write_text(
+                "[Interface]\n"
+                f"PrivateKey = {_VALID_KEY_A}\n"
+                "Address = 10.7.0.2/24\n"
+                "MTU = 1280\n"
+                "Reserved = AQID\n"
+                "\n"
+                "[Peer]\n"
+                f"PublicKey = {_VALID_KEY_B}\n"
+                "Endpoint = nl-free.example.net:51820\n"
+                "\n"
+                "[Peer]\n"
+                f"PublicKey = {_VALID_KEY_C}\n"
+                "Endpoint = [2001:db8::1]:443\n"
+                "AllowedIPs = 192.168.0.0/16\n",
+                encoding="utf-8",
+            )
+            domain_profile = wireguard.parse_wireguard_config(domain_conf)
+            self.assertEqual(domain_profile.mtu, 1280)
+            self.assertEqual(domain_profile.peers[0].reserved, (1, 2, 3))
+            self.assertEqual(domain_profile.peers[1].endpoint_host, "2001:db8::1")
+            sb_domain_cfg = wireguard.build_singbox_wireguard_config(domain_profile)
+            self.assertTrue(any(srv.get("tag") == "bootstrap-dns" for srv in sb_domain_cfg["dns"]["servers"]))
+            self.assertEqual(sb_domain_cfg["endpoints"][0]["domain_resolver"], "bootstrap-dns")
+
+            if sb := _find_test_sing_box():
+                for idx, cfg in enumerate((sb_cfg, sb_domain_cfg)):
+                    out_json = root / f"sb-{idx}.json"
+                    out_json.write_text(json.dumps(cfg), encoding="utf-8")
+                    res = subprocess.run([sb, "check", "-c", str(out_json)], capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, msg=res.stderr)
+                if bwrap := shutil.which("bwrap"):
+                    work_dir = root / "work"
+                    work_dir.mkdir()
+                    mounts = desktop.desktop_mounts(
+                        work_dir, "1.1.1.1", "vpngate0",
+                        sing_box=sb, minimal=True,
+                    )
+                    self.assertIn((str(Path(sb).resolve()), f"{desktop.RUNTIME}/sing-box"),
+                                  [(mounts[i + 1], mounts[i + 2]) for i in range(len(mounts)) if mounts[i] == "--ro-bind"])
+                    bwrap_res = subprocess.run([
+                        bwrap, "--ro-bind", "/", "/", "--tmpfs", "/run", "--dir", desktop.RUNTIME,
+                        "--ro-bind", str(Path(sb).resolve()), f"{desktop.RUNTIME}/sing-box",
+                        "--ro-bind", str(root / "sb-0.json"), f"{desktop.RUNTIME}/wg.json",
+                        "--", f"{desktop.RUNTIME}/sing-box", "check", "-c", f"{desktop.RUNTIME}/wg.json",
+                    ], capture_output=True, text=True)
+                    self.assertEqual(bwrap_res.returncode, 0, msg=bwrap_res.stderr)
+
+    def test_wireguard_parse_errors_and_resolve_launch(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_key = root / "badkey.conf"
+            bad_key.write_text(
+                f"[Interface]\nPrivateKey = not-base64!!\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {_VALID_KEY_B}\nEndpoint = 1.2.3.4:51820\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "PrivateKey"):
+                wireguard.parse_wireguard_config(bad_key)
+
+            no_peer = root / "nopeer.conf"
+            no_peer.write_text(f"[Interface]\nPrivateKey = {_VALID_KEY_A}\nAddress = 10.0.0.2/32\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Peer"):
+                wireguard.parse_wireguard_config(no_peer)
+
+            good = root / "good.conf"
+            good.write_text(
+                f"[Interface]\nPrivateKey = {_VALID_KEY_A}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {_VALID_KEY_B}\nEndpoint = 1.2.3.4:51820\n",
+                encoding="utf-8",
+            )
+            cmd = wireguard.wireguard_command(good)
+            self.assertEqual(core.display_command_name(cmd), "WireGuard · good.conf")
+            self.assertEqual(Path(wireguard.extract_wireguard_config_path(cmd)).resolve(), good.resolve())
+
+            spec = core.Config(cmd, "auto", 1089).resolve_launch()
+            self.assertEqual(spec.builtin, "wireguard")
+            self.assertEqual(spec.config_file, good.resolve())
+
+            with self.assertRaisesRegex(core.GatewayError, "interface to auto"):
+                core.Config(cmd, "wg0", 1089).resolve_launch()
+            with self.assertRaisesRegex(core.GatewayError, "without a terminal window"):
+                core.Config(cmd, "auto", 1089, terminal=True).resolve_launch()
+
+
+class OpenVPNConfigAndAuthTest(unittest.TestCase):
+    def setUp(self):
+        scope = ExitStack()
+        self.addCleanup(scope.close)
+        self.root = Path(scope.enter_context(TemporaryDirectory()))
+        self.config_home = self.root / "config"
+        scope.enter_context(patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.config_home)}, clear=False))
+
+    def test_inspect_ovpn_and_private_auth_storage(self):
+        ovpn = self.root / "proton.tcp.ovpn"
+        ovpn.write_text(
+            "client\nproto tcp\nremote 109.204.35.233 443\nremote 109.204.35.233 8443\n"
+            "auth-user-pass\n"
+            "<ca>\n# auth-user-pass inside cert ignored\n</ca>\n",
+            encoding="utf-8",
+        )
+        info = openvpn_config.inspect_ovpn(ovpn)
+        self.assertTrue(info.needs_auth)
+        self.assertFalse(info.has_auth_file)
+        self.assertEqual(info.proto, "tcp")
+        self.assertEqual(info.remotes, ("109.204.35.233:443", "109.204.35.233:8443"))
+        self.assertIn("Login required", openvpn_config.summarize_openvpn_info(info))
+
+        with self.assertRaisesRegex(ValueError, "line breaks"):
+            openvpn_config.save_openvpn_auth(ovpn, "alice\nbob", "pw")
+
+        auth_file = openvpn_config.save_openvpn_auth(ovpn, "alice", "s3cr3t-pw!")
+        self.assertEqual(stat.S_IMODE(auth_file.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(auth_file.stat().st_mode), 0o600)
+        self.assertTrue(openvpn_config.has_saved_openvpn_auth(ovpn))
+        user, has_pw = openvpn_config.load_openvpn_username(ovpn)
+        self.assertEqual((user, has_pw), ("alice", True))
+        self.assertIn("Saved login (alice)", openvpn_config.summarize_openvpn_info(info))
+
+        # Credentials are never placed into settings.json.
+        settings.save_settings(settings.Settings(command=openvpn_config.openvpn_command(ovpn)))
+        self.assertNotIn("s3cr3t-pw!", settings.settings_path().read_text(encoding="utf-8"))
+
+        fake_ovpn_bin = self.root / "bin/openvpn"
+        fake_ovpn_bin.parent.mkdir()
+        fake_ovpn_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_ovpn_bin.chmod(0o755)
+        with patch("vpngate.core.shutil.which", return_value=str(fake_ovpn_bin)):
+            spec = core.Config(openvpn_config.openvpn_command(ovpn), "auto", 1089).resolve_launch()
+            self.assertEqual(spec.builtin, "openvpn")
+            self.assertEqual(spec.auth_file, auth_file)
+            self.assertEqual(spec.argv[-2:], ["--auth-user-pass", f"{desktop.RUNTIME}/openvpn.auth"])
+
+            # Ask-in-terminal mode does not pass saved --auth-user-pass
+            ask_cmd = openvpn_config.openvpn_command(ovpn, ask_auth=True)
+            spec_ask = core.Config(ask_cmd, "auto", 1089).resolve_launch()
+            self.assertIsNone(spec_ask.auth_file)
+            self.assertEqual(spec_ask.argv, [str(fake_ovpn_bin), "--config", str(ovpn.resolve())])
+
+            # Clearing credentials requires credentials or ask-auth
+            openvpn_config.clear_openvpn_auth(ovpn)
+            self.assertFalse(openvpn_config.has_saved_openvpn_auth(ovpn))
+            with self.assertRaisesRegex(core.GatewayError, "username and password"):
+                core.Config(openvpn_config.openvpn_command(ovpn), "auto", 1089).resolve_launch()
+
+    def test_protected_extra_blocks_arbitrary_client_mounting_openvpn_auth(self):
+        ovpn = self.root / "p.ovpn"
+        ovpn.write_text("client\nauth-user-pass\n", encoding="utf-8")
+        auth_file = openvpn_config.save_openvpn_auth(ovpn, "alice", "secret")
+        work = self.root / "work"
+        work.mkdir()
+        with self.assertRaisesRegex(desktop.DesktopError, "private configuration"):
+            desktop.desktop_mounts(
+                work, "1.1.1.1", "vpngate0",
+                executable="/usr/bin/true",
+                command_args=["/usr/bin/true", "--steal", str(auth_file)],
+                protected_extra=(openvpn_config.openvpn_auth_dir(),),
+                minimal=True,
+            )
+
+
+class CatalogAndMinimalDesktopTest(unittest.TestCase):
+    def test_5_category_catalog_classification_and_filtering(self):
+        fake_apps = [
+            _FakeDesktopEntry(app_id="proton.vpn.app.gtk.desktop", name="Proton VPN", exec_line="protonvpn-app", icon="proton-vpn-logo"),
+            _FakeDesktopEntry(app_id="nordvpn-gui.desktop", name="NordVPN", exec_line="nordvpn-gui", icon="nordvpn-gui"),
+            _FakeDesktopEntry(app_id="com.nordvpn.nordvpn-gui.desktop", name="NordVPN", exec_line="", icon="nordvpn-gui", show=False, nodisplay=True, fields={"X-VPNDock-IconAlias": "true"}),
+            _FakeDesktopEntry(app_id="lantern.desktop", name="Lantern", exec_line="lantern %U", icon="lantern"),
+            _FakeDesktopEntry(app_id="org.getlantern.lantern.desktop", name="Lantern", exec_line="", icon="lantern", show=False, nodisplay=True),
+            _FakeDesktopEntry(app_id="io.frama.tractor.carburetor.desktop", name="Carburetor", exec_line="/usr/bin/flatpak run --command=gapplication io.frama.tractor.carburetor launch io.frama.tractor.carburetor", icon="io.frama.tractor.carburetor"),
+            _FakeDesktopEntry(app_id="v2rayn.desktop", name="v2rayN", exec_line="/opt/v2rayN/v2rayN", icon="v2rayn"),
+            _FakeDesktopEntry(app_id="throne.desktop", name="Throne", exec_line="/home/u/ExApps/Throne/Throne %U", icon="throne"),
+            _FakeDesktopEntry(app_id="debian13-box-psiphonlinuxgui.desktop", name="Psiphon", exec_line="/usr/bin/distrobox-enter -n box -- psiphon", icon="psiphon"),
+            _FakeDesktopEntry(app_id="io.github.vpndock.VpnDock.desktop", name="VPN Dock", exec_line="vpndock", icon="io.github.vpndock.VpnDock"),
+            _FakeDesktopEntry(app_id="io.github.sigmasd.stimulator.desktop", name="Stimulator", exec_line="/usr/bin/flatpak run io.github.sigmasd.stimulator"),
+            _FakeDesktopEntry(app_id="snap.nord.desktop", name="Nord Snap", exec_line="/snap/bin/nordvpn", fields={"X-SnapInstanceName": "nord"}),
+        ]
+        grouped = catalog.discover_shortcuts(apps=fake_apps)
+        self.assertEqual([s.name for s in grouped[catalog.CATEGORY_VPN_APPS]], ["Proton VPN", "NordVPN"])
+        self.assertEqual([s.name for s in grouped[catalog.CATEGORY_SPECIAL]], ["Lantern"])
+        self.assertEqual([s.name for s in grouped[catalog.CATEGORY_PROXY_APPS]], ["v2rayN", "Carburetor", "Throne"])
+        carb = grouped[catalog.CATEGORY_PROXY_APPS][1]
+        self.assertTrue(carb.is_flatpak)
+        self.assertEqual(carb.badge, "Flatpak · Tor proxy")
+
+        self.assertEqual(catalog.infer_category("vpndock-wg --config /tmp/a.conf"), catalog.CATEGORY_WIREGUARD)
+        self.assertEqual(catalog.infer_category("wireproxy --config /tmp/a.conf"), catalog.CATEGORY_WIREGUARD)
+        self.assertEqual(catalog.infer_category("vpndock-ovpn --config /tmp/a.ovpn"), catalog.CATEGORY_OPENVPN)
+        self.assertEqual(catalog.infer_category("openvpn --config /tmp/a.ovpn"), catalog.CATEGORY_OPENVPN)
+        self.assertEqual(catalog.infer_category("lantern %U"), catalog.CATEGORY_SPECIAL)
+        self.assertEqual(catalog.infer_category("/home/u/ExApps/v2rayN/v2rayN"), catalog.CATEGORY_PROXY_APPS)
+        self.assertEqual(catalog.infer_category("/usr/bin/flatpak run io.frama.tractor.carburetor"), catalog.CATEGORY_PROXY_APPS)
+        self.assertEqual(catalog.infer_category("protonvpn-app"), catalog.CATEGORY_VPN_APPS)
+
+    def test_lantern_and_nordvpn_daemon_unwrap_env_and_minimal_skips_nm(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            lantern = bin_dir / "lantern"
+            lanternd = bin_dir / "lanternd"
+            for f in (lantern, lanternd):
+                f.touch()
+                f.chmod(0o755)
+            self.assertEqual(
+                desktop._lantern_daemon(["/usr/bin/env", "FOO=1", str(lantern)]),
+                str(lanternd.resolve()),
+            )
+            work = root / "work"
+            work.mkdir()
+            with patch("vpngate.desktop.Path", side_effect=lambda *p: root / "missing-nm" if p == ("/etc/NetworkManager",) else Path(*p)):
+                args = desktop.desktop_mounts(
+                    work, "1.1.1.1", "vpngate0",
+                    sing_box=str(lantern), minimal=True,
+                )
+            self.assertEqual(
+                dict((args[i + 1], args[i + 2]) for i in range(len(args)) if args[i] == "--setenv")["VPNDOCK_MINIMAL_SANDBOX"],
+                "1",
+            )
+
+
+class UISmokeTest(unittest.TestCase):
+    def test_window_initializes_all_5_categories_when_display_available(self):
+        if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+            self.skipTest("No graphical display available in this test session.")
+        import gi
+
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw
+        from vpngate import ui
+
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}, clear=False):
+            ovpn = Path(tmp) / "test.tcp.ovpn"
+            ovpn.write_text("client\nproto tcp\nremote 109.204.35.233 443\nauth-user-pass\n", encoding="utf-8")
+            app = Adw.Application(application_id="io.github.vpndock.TestSmoke")
+            app.register(None)
+            win = ui.Window(app)
+            try:
+                for cat in catalog.ALL_CATEGORIES:
+                    win.set_category(cat)
+                    self.assertEqual(win.category_stack.get_visible_child_name(), cat)
+                win._save_client(openvpn_config.openvpn_command(ovpn), str(ovpn.parent), name="OpenVPN · test.tcp.ovpn", category=catalog.CATEGORY_OPENVPN)
+                self.assertTrue(win.ovpn_info_box.get_visible())
+                self.assertTrue(win.ovpn_auth_box.get_visible())
+            finally:
+                win.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()

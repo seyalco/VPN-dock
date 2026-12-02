@@ -20,6 +20,7 @@ class SavedClient:
     folder: str = ""
     icon: str = ""
     terminal: bool = False
+    category: str = ""
 
 
 @dataclass(frozen=True)
@@ -58,8 +59,9 @@ def upsert_saved_client(
     *,
     limit: int = SAVED_CLIENT_LIMIT,
     terminal: bool | None = None,
+    category: str | None = None,
 ) -> tuple[SavedClient, ...]:
-    """Insert or move a saved VPN client to the front, preserving icon/name fallbacks."""
+    """Insert or move a saved VPN client to the front, preserving icon/name/category fallbacks."""
     command = item.command.strip()
     if not command:
         return tuple(clients)[:limit]
@@ -68,6 +70,7 @@ def upsert_saved_client(
     icon = item.icon.strip()
     folder = item.folder
     existing_terminal = False
+    existing_category = ""
     others = []
     for existing in clients:
         if existing.command.strip() == command:
@@ -78,6 +81,7 @@ def upsert_saved_client(
             if not folder:
                 folder = existing.folder
             existing_terminal = existing.terminal
+            existing_category = existing.category
         else:
             others.append(existing)
     if not name:
@@ -86,8 +90,13 @@ def upsert_saved_client(
         bool(terminal) if terminal is not None
         else (existing_terminal if not raw_name and not item.terminal else bool(item.terminal))
     )
+    resolved_category = (
+        category.strip() if category is not None
+        else (item.category.strip() or existing_category)
+    )
     entry = SavedClient(
-        name=name, command=command, folder=folder, icon=icon, terminal=resolved_terminal,
+        name=name, command=command, folder=folder, icon=icon,
+        terminal=resolved_terminal, category=resolved_category,
     )
     return (entry, *others)[:limit]
 
@@ -111,6 +120,7 @@ def _load_saved_clients(raw) -> tuple[SavedClient, ...]:
         folder = item.get("folder", "")
         icon = item.get("icon", "")
         raw_terminal = item.get("terminal", False)
+        raw_category = item.get("category", "")
         if not (isinstance(command, str) and isinstance(name, str)):
             continue
         command = command.strip()
@@ -124,6 +134,7 @@ def _load_saved_clients(raw) -> tuple[SavedClient, ...]:
             folder=folder if isinstance(folder, str) else "",
             icon=icon.strip() if isinstance(icon, str) else "",
             terminal=raw_terminal if isinstance(raw_terminal, bool) else False,
+            category=raw_category.strip() if isinstance(raw_category, str) else "",
         ))
         if len(clients) >= SAVED_CLIENT_LIMIT:
             break

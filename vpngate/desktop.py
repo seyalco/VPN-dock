@@ -151,6 +151,30 @@ class DesktopProfile:
     data: Path
     state: Path
     system: Path
+    cache: Path
+    machine_id: Path
+
+
+def _ensure_profile_machine_id(path):
+    try:
+        fd = _owner_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    except FileExistsError:
+        _read_profile_machine_id(path)
+        return path
+    with os.fdopen(fd, "wb") as stream:
+        stream.write((secrets.token_hex(16) + "\n").encode("ascii"))
+        stream.flush()
+        os.fsync(stream.fileno())
+    return path
+
+
+def _read_profile_machine_id(path):
+    with os.fdopen(_owner_file(path, os.O_RDONLY), "rb") as stream:
+        raw = stream.read(65)
+    stripped = raw.rstrip(b"\n")
+    if not re.fullmatch(rb"[0-9a-f]{32}", stripped):
+        raise DesktopError("The private desktop machine-id record is invalid.")
+    return stripped.decode("ascii") + "\n"
 
 
 @contextmanager
@@ -189,7 +213,9 @@ def desktop_profile(executable):
         _private_directory(data / "keyrings")
         state = _private_directory(client / "state")
         system = _private_directory(client / "system")
-        yield DesktopProfile(root, client, config, data, state, system)
+        cache = _private_directory(client / "cache")
+        machine_id = _ensure_profile_machine_id(client / "machine-id")
+        yield DesktopProfile(root, client, config, data, state, system, cache, machine_id)
 
 
 def _executable_names(executable):
@@ -210,7 +236,10 @@ def _is_proton_client(executable):
 
 def _nordvpn_daemon(command):
     """Find NordVPN's companion daemon when launching NordVPN GUI or CLI."""
-    if not command or not (_executable_names(command[0]) & _NORDVPN_EXECUTABLES):
+    from .validation import unwrap_env_prefix
+
+    unwrapped = unwrap_env_prefix(command)
+    if not unwrapped or not (_executable_names(unwrapped[0]) & _NORDVPN_EXECUTABLES):
         return None
     located = shutil.which("nordvpnd", path=SYSTEM_PATH)
     if not located:
@@ -735,9 +764,10 @@ def _ensure_mount_file(path):
 
 
 def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_display=False,
-                   executable=None, command_args=(), keyring=None, profile=None):
+                   executable=None, command_args=(), keyring=None, profile=None,
+                   sing_box=None, openvpn_auth=None, protected_extra=(), minimal=False):
     """Build the mounts and environment for a fresh private desktop stack."""
-    dep = desktop_dependencies(require_display=require_display)
+    dep = DesktopDependencies(None, {}) if minimal else desktop_dependencies(require_display=require_display)
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", uplink):
         raise DesktopError("Invalid private desktop uplink name.")
     resolver = IPv4Address(resolver)
@@ -755,31 +785,58 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
         if any(path.is_relative_to(profile.root) for path in protected):
             raise DesktopError("The private profile directory must be separate from the app and its display.")
         protected += (profile.root,)
+    for extra in protected_extra:
+        extra_path = Path(extra).resolve()
+        if any(path.is_relative_to(extra_path) or extra_path.is_relative_to(path) for path in protected):
+            raise DesktopError("The protected directory must be separate from the app and its display.")
+        protected += (extra_path,)
     restore = _selected_mounts(hidden, home, protected, working_directory, executable, command_args)
 
-    is_lantern = bool(executable and _lantern_daemon([executable]))
-    is_nordvpn = bool(executable and _nordvpn_daemon([executable]))
-    is_proton = bool(executable and _is_proton_client(executable))
+    sb_source = None
+    if sing_box is not None:
+        try:
+            sb_source = Path(sing_box).resolve(strict=True)
+        except OSError as error:
+            raise DesktopError("The bundled sing-box binary is unavailable.") from error
+        if not sb_source.is_file() or not os.access(sb_source, os.X_OK):
+            raise DesktopError("The bundled sing-box binary is not executable.")
+
+    ovpn_auth_source = None
+    if openvpn_auth is not None:
+        try:
+            ovpn_auth_source = Path(openvpn_auth).resolve(strict=True)
+            with os.fdopen(_owner_file(ovpn_auth_source, os.O_RDONLY), "rb"):
+                pass
+        except OSError as error:
+            raise DesktopError("The saved OpenVPN credentials file could not be verified.") from error
+
+    is_lantern = False if minimal else bool(executable and _lantern_daemon([executable]))
+    is_nordvpn = False if minimal else bool(executable and _nordvpn_daemon([executable]))
+    is_proton = False if minimal else bool(executable and _is_proton_client(executable))
 
     data = work / "desktop"
     data.mkdir(mode=0o700)
     app_state = work / "app-state"
     app_state.mkdir(mode=0o700)
-    config = data / "NetworkManager"
-    config.mkdir(mode=0o700)
-    for name in ("conf.d", "system-connections"):
-        (config / name).mkdir(mode=0o700)
-    _write(config / "NetworkManager.conf", _nm_config(uplink))
-    dconf = shutil.which("dconf-service", path=DCONF_PATH)
-    activation = data / "session-services" if dconf else None
-    if activation:
-        activation.mkdir(mode=0o700)
-        _write(data / "dconf-profile", "user-db:user\n")
-        _write(activation / "ca.desrt.dconf.service",
-               f"[D-BUS Service]\nName=ca.desrt.dconf\nExec={shlex.quote(dconf)}\n")
-    _write(data / "system.conf", _bus_config("system", SYSTEM_BUS))
-    _write(data / "session.conf", _bus_config("session", SESSION_BUS, activation))
-    _write(data / "machine-id", secrets.token_hex(16) + "\n")
+    config = None
+    activation = None
+    if not minimal:
+        config = data / "NetworkManager"
+        config.mkdir(mode=0o700)
+        for name in ("conf.d", "system-connections"):
+            (config / name).mkdir(mode=0o700)
+        _write(config / "NetworkManager.conf", _nm_config(uplink))
+        dconf = shutil.which("dconf-service", path=DCONF_PATH)
+        activation = data / "session-services" if dconf else None
+        if activation:
+            activation.mkdir(mode=0o700)
+            _write(data / "dconf-profile", "user-db:user\n")
+            _write(activation / "ca.desrt.dconf.service",
+                   f"[D-BUS Service]\nName=ca.desrt.dconf\nExec={shlex.quote(dconf)}\n")
+        _write(data / "system.conf", _bus_config("system", SYSTEM_BUS))
+        _write(data / "session.conf", _bus_config("session", SESSION_BUS, activation))
+    machine_id_value = _read_profile_machine_id(profile.machine_id) if profile else (secrets.token_hex(16) + "\n")
+    _write(data / "machine-id", machine_id_value)
     _write(data / "resolv.conf", f"nameserver {resolver}\noptions timeout:3 attempts:2\n")
     _write(data / "hosts", "127.0.0.1 localhost vpndock\n::1 localhost\n")
     shell = "/bin/bash" if Path("/bin/bash").is_file() else "/bin/sh"
@@ -827,6 +884,10 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
     # restored after the host runtime, home and temporary directories are hidden.
     args.extend(("--ro-bind", str(work), str(work), "--ro-bind", str(ROOT), str(ROOT),
                  "--bind", str(app_state), str(app_state)))
+    if sb_source is not None:
+        args.extend(("--ro-bind", str(sb_source), f"{RUNTIME}/sing-box"))
+    if ovpn_auth_source is not None:
+        args.extend(("--ro-bind", str(ovpn_auth_source), f"{RUNTIME}/openvpn.auth"))
     args.extend(restore)
     if profile:
         _private_directory(profile.data / "keyrings")
@@ -834,20 +895,22 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
             "--tmpfs", str(profile.root),
             "--bind", str(profile.config), f"{HOME}/config",
             "--bind", str(profile.data), f"{HOME}/data",
+            "--bind", str(profile.cache), f"{HOME}/cache",
             "--bind", str(profile.state), f"{HOME}/state",
         ))
     if keyring:
         args.extend(("--tmpfs", str(keyring.root), "--bind", str(keyring.data), f"{HOME}/data/keyrings"))
 
-    if gtk_ini := _host_gtk_appearance():
-        gtk_file = _write(data / "gtk-settings.ini", gtk_ini)
-        for gtk_dir in ("gtk-3.0", "gtk-4.0"):
-            if profile:
-                gtk_path = _ensure_owned_subdir(profile.config / gtk_dir)
-                _ensure_mount_file(gtk_path / "settings.ini")
-            else:
-                args.extend(("--perms", "0700", "--dir", f"{HOME}/config/{gtk_dir}"))
-            args.extend(("--ro-bind", gtk_file, f"{HOME}/config/{gtk_dir}/settings.ini"))
+    if not minimal:
+        if gtk_ini := _host_gtk_appearance():
+            gtk_file = _write(data / "gtk-settings.ini", gtk_ini)
+            for gtk_dir in ("gtk-3.0", "gtk-4.0"):
+                if profile:
+                    gtk_path = _ensure_owned_subdir(profile.config / gtk_dir)
+                    _ensure_mount_file(gtk_path / "settings.ini")
+                else:
+                    args.extend(("--perms", "0700", "--dir", f"{HOME}/config/{gtk_dir}"))
+                args.extend(("--ro-bind", gtk_file, f"{HOME}/config/{gtk_dir}/settings.ini"))
 
     if is_lantern:
         lantern_dir = (_ensure_owned_subdir(profile.system / "lantern")
@@ -872,20 +935,22 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
 
     if dep.wayland:
         args.extend(("--ro-bind", str(dep.wayland), f"{RUNTIME}/wayland"))
-    if not Path("/etc/NetworkManager").is_dir():
-        raise DesktopError("NetworkManager config directory is unavailable.")
-    args.extend(("--bind", str(config), "/etc/NetworkManager"))
+    if not minimal:
+        if not Path("/etc/NetworkManager").is_dir():
+            raise DesktopError("NetworkManager config directory is unavailable.")
+        args.extend(("--bind", str(config), "/etc/NetworkManager"))
     for name in ("machine-id", "resolv.conf", "hosts", "passwd", "group", "nsswitch.conf"):
         target = Path("/etc", name).resolve()
         args.extend(("--ro-bind", str(data / name), str(target)))
-    for path in ("/usr/lib/NetworkManager/conf.d", "/lib/NetworkManager/conf.d"):
-        if Path(path).is_dir():
-            resolved = str(Path(path).resolve())
-            if resolved not in args:
-                args.extend(("--tmpfs", resolved))
-    args.extend(_stage_nm_vpn_plugins(data))
-    args.extend(_stage_openvpn_scripts(data))
-    args.extend(_stage_openvpn_wrapper(data))
+    if not minimal:
+        for path in ("/usr/lib/NetworkManager/conf.d", "/lib/NetworkManager/conf.d"):
+            if Path(path).is_dir():
+                resolved = str(Path(path).resolve())
+                if resolved not in args:
+                    args.extend(("--tmpfs", resolved))
+        args.extend(_stage_nm_vpn_plugins(data))
+        args.extend(_stage_openvpn_scripts(data))
+        args.extend(_stage_openvpn_wrapper(data))
 
     environment = {
         "HOME": HOME,
@@ -907,6 +972,8 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path={SESSION_BUS}",
         "VPNDOCK_UPLINK": uplink,
     }
+    if minimal:
+        environment["VPNDOCK_MINIMAL_SANDBOX"] = "1"
     if activation:
         environment.update(GSETTINGS_BACKEND="dconf", DCONF_PROFILE=str(data / "dconf-profile"))
     else:
@@ -974,8 +1041,11 @@ def _publish_pid(directory, pid):
 
 def _lantern_daemon(command):
     """Find Lantern's companion daemon when launching the desktop client."""
+    from .validation import unwrap_env_prefix
+
+    unwrapped = unwrap_env_prefix(command)
     try:
-        executable = Path(command[0]).resolve(strict=True)
+        executable = Path(unwrapped[0]).resolve(strict=True)
     except (OSError, IndexError):
         return None
     if executable.name != "lantern":
@@ -1136,7 +1206,7 @@ def run_desktop(marker, command):
         raise DesktopError("Refused to start desktop services outside a private user namespace.")
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    tools = _system_tools()
+    minimal = os.environ.pop("VPNDOCK_MINIMAL_SANDBOX", "") == "1"
     work = Path(marker).parent
     data = work / "desktop"
     unlock = os.environ.pop("VPNDOCK_KEYRING_UNLOCK", "") == "1"
@@ -1160,70 +1230,72 @@ def run_desktop(marker, command):
 
     try:
         _wait(lambda: Path(marker).is_file(), (), lambda: stopped, "Private uplink", 25)
-        _write_consolekit_session()
-        nm_uplink_ready = _prepare_nm_uplink_forwarding(uplink) if uplink else False
-        for kind, socket in (("system", SYSTEM_BUS), ("session", SESSION_BUS)):
-            process = start(tools["dbus-daemon"], "--nofork", f"--config-file={data / (kind + '.conf')}")
-            _wait(lambda: Path(socket).is_socket(), (process,), lambda: stopped, f"Private {kind} D-Bus", 5)
+        if not minimal:
+            tools = _system_tools()
+            _write_consolekit_session()
+            nm_uplink_ready = _prepare_nm_uplink_forwarding(uplink) if uplink else False
+            for kind, socket in (("system", SYSTEM_BUS), ("session", SESSION_BUS)):
+                process = start(tools["dbus-daemon"], "--nofork", f"--config-file={data / (kind + '.conf')}")
+                _wait(lambda: Path(socket).is_socket(), (process,), lambda: stopped, f"Private {kind} D-Bus", 5)
 
-        manager = start(tools["NetworkManager"], "--no-daemon", "--log-level=WARN")
-        _wait(lambda: _has_name(tools["dbus-send"], "system", "org.freedesktop.NetworkManager"),
-              (manager,), lambda: stopped, "Private NetworkManager", 14)
-        if nm_uplink_ready:
-            _activate_nm_uplink(tools["nmcli"])
+            manager = start(tools["NetworkManager"], "--no-daemon", "--log-level=WARN")
+            _wait(lambda: _has_name(tools["dbus-send"], "system", "org.freedesktop.NetworkManager"),
+                  (manager,), lambda: stopped, "Private NetworkManager", 14)
+            if nm_uplink_ready:
+                _activate_nm_uplink(tools["nmcli"])
 
-        if keyring := shutil.which("gnome-keyring-daemon", path=SYSTEM_PATH):
-            if unlock:
+            if keyring := shutil.which("gnome-keyring-daemon", path=SYSTEM_PATH):
+                if unlock:
+                    try:
+                        daemon = start(keyring, "--foreground", "--components=secrets", "--unlock", stdin=sys.stdin)
+                    finally:
+                        sys.stdin.close()
+                else:
+                    daemon = start(keyring, "--foreground", "--components=secrets")
                 try:
-                    daemon = start(keyring, "--foreground", "--components=secrets", "--unlock", stdin=sys.stdin)
-                finally:
-                    sys.stdin.close()
+                    _wait(lambda: _has_name(tools["dbus-send"], "session", "org.freedesktop.secrets"),
+                          (daemon,), lambda: stopped, "Private Secret Service", 5)
+                    if unlock:
+                        if not _keyring_unlocked(tools["dbus-send"]):
+                            raise DesktopError("Could not unlock the application's private keyring.")
+                        print("The application's private keyring is unlocked.", flush=True)
+                except DesktopError as error:
+                    if unlock:
+                        raise
+                    print(error, flush=True)
+                    if daemon.poll() is None:
+                        daemon.terminate()
+                    services.remove(daemon)
+                    optional_services.append(daemon)
             else:
-                daemon = start(keyring, "--foreground", "--components=secrets")
-            try:
-                _wait(lambda: _has_name(tools["dbus-send"], "session", "org.freedesktop.secrets"),
-                      (daemon,), lambda: stopped, "Private Secret Service", 5)
                 if unlock:
-                    if not _keyring_unlocked(tools["dbus-send"]):
-                        raise DesktopError("Could not unlock the application's private keyring.")
-                    print("The application's private keyring is unlocked.", flush=True)
-            except DesktopError as error:
-                if unlock:
-                    raise
-                print(error, flush=True)
-                if daemon.poll() is None:
-                    daemon.terminate()
-                services.remove(daemon)
-                optional_services.append(daemon)
-        else:
-            if unlock:
-                raise DesktopError("gnome-keyring is required to unlock this application's private keyring.")
-            print("Private Secret Service unavailable. Some VPN clients need gnome-keyring.", flush=True)
+                    raise DesktopError("gnome-keyring is required to unlock this application's private keyring.")
+                print("Private Secret Service unavailable. Some VPN clients need gnome-keyring.", flush=True)
 
-        print("Private NetworkManager and desktop buses are ready.", flush=True)
-        if lantern_daemon := _lantern_daemon(command):
-            for directory in ("/var/lib/lantern", "/var/log/lantern", "/run/lantern"):
-                Path(directory).mkdir(mode=0o755, parents=True, exist_ok=True)
-            lanternd = start(
-                lantern_daemon, "run", "--log-level=warn",
-                "--data-path=/var/lib/lantern", "--log-path=/var/log/lantern",
-            )
-            _wait(lambda: Path("/var/run/lantern/lanternd.sock").is_socket(),
-                  (lanternd,), lambda: stopped, "Private Lantern daemon", 10)
-            print("Private Lantern daemon is ready.", flush=True)
-        if nordvpn_daemon := _nordvpn_daemon(command):
-            for directory in ("/var/lib/nordvpn/data", "/var/lib/nordvpn/conf", "/var/log/nordvpn", "/run/nordvpn"):
-                Path(directory).mkdir(mode=0o755, parents=True, exist_ok=True)
-            log_fd = os.open(
-                "/var/log/nordvpn/daemon.log",
-                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
-            )
-            with os.fdopen(log_fd, "wb") as daemon_log:
-                nordvpnd = start(nordvpn_daemon, stdout=daemon_log, stderr=subprocess.STDOUT)
-            _wait(lambda: Path("/run/nordvpn/nordvpnd.sock").is_socket(),
-                  (nordvpnd,), lambda: stopped, "Private NordVPN daemon", 12)
-            print("Private NordVPN daemon is ready.", flush=True)
+            print("Private NetworkManager and desktop buses are ready.", flush=True)
+            if lantern_daemon := _lantern_daemon(command):
+                for directory in ("/var/lib/lantern", "/var/log/lantern", "/run/lantern"):
+                    Path(directory).mkdir(mode=0o755, parents=True, exist_ok=True)
+                lanternd = start(
+                    lantern_daemon, "run", "--log-level=warn",
+                    "--data-path=/var/lib/lantern", "--log-path=/var/log/lantern",
+                )
+                _wait(lambda: Path("/var/run/lantern/lanternd.sock").is_socket(),
+                      (lanternd,), lambda: stopped, "Private Lantern daemon", 10)
+                print("Private Lantern daemon is ready.", flush=True)
+            if nordvpn_daemon := _nordvpn_daemon(command):
+                for directory in ("/var/lib/nordvpn/data", "/var/lib/nordvpn/conf", "/var/log/nordvpn", "/run/nordvpn"):
+                    Path(directory).mkdir(mode=0o755, parents=True, exist_ok=True)
+                log_fd = os.open(
+                    "/var/log/nordvpn/daemon.log",
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                )
+                with os.fdopen(log_fd, "wb") as daemon_log:
+                    nordvpnd = start(nordvpn_daemon, stdout=daemon_log, stderr=subprocess.STDOUT)
+                _wait(lambda: Path("/run/nordvpn/nordvpnd.sock").is_socket(),
+                      (nordvpnd,), lambda: stopped, "Private NordVPN daemon", 12)
+                print("Private NordVPN daemon is ready.", flush=True)
         app = subprocess.Popen(command, stdin=subprocess.DEVNULL)
         _publish_pid(work / "app-state", app.pid)
         while not stopped and app.poll() is None:

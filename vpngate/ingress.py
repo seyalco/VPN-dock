@@ -203,6 +203,7 @@ def start_chained(gateway, upstream, stop):
     )
     if stop.is_set():
         raise InterruptedError("Stopped.")
+    gateway.upstream_udp_supported = udp_supported
     if udp_supported:
         gateway.output("VPN Dock", "Upstream SOCKS5 supports UDP ASSOCIATE; TCP, UDP, and DNS uplink enabled.")
     else:

@@ -21,9 +21,23 @@ import tempfile
 import threading
 import time
 
-from .desktop import NM_BRIDGE, NM_INTERNAL_INTERFACES, NM_VETH_PEER, NM_VETH_PORT
+from .desktop import NM_BRIDGE, NM_INTERNAL_INTERFACES, NM_VETH_PEER, NM_VETH_PORT, RUNTIME, SYSTEM_PATH
 from .ingress import RELAY_PORT, UPLINK_INTERFACE as CHAIN_UPLINK, Upstream, start_chained
 from .local_proxy import LocalProxy
+from .openvpn_config import (
+    extract_openvpn_command,
+    has_saved_openvpn_auth,
+    inspect_ovpn,
+    openvpn_auth_dir,
+    openvpn_auth_path,
+)
+from .wireguard import (
+    WG_PROXY_PORT,
+    build_singbox_wireguard_config,
+    extract_wireguard_config_path,
+    parse_wireguard_config,
+    summarize_wireguard_profile,
+)
 
 ROOT = Path(__file__).resolve().parent
 UPLINK = "vpngate0"
@@ -49,6 +63,9 @@ class LaunchSpec:
     argv: list[str]
     executable: str
     directory: Path | None = None
+    builtin: str = ""
+    config_file: Path | None = None
+    auth_file: Path | None = None
 
 
 def _scan_raw_clauses(raw: str):
@@ -210,6 +227,10 @@ def command_head_tokens(command: str) -> list[str]:
 
 def display_command_name(command: str) -> str:
     """Derive a concise display name from a VPN command string."""
+    if wg_path := extract_wireguard_config_path(command):
+        return f"WireGuard · {Path(wg_path).name}"
+    if ovpn := extract_openvpn_command(command):
+        return f"OpenVPN · {Path(ovpn[0]).name}"
     tokens = command_head_tokens(command)
     if tokens:
         return Path(tokens[0]).name or tokens[0]
@@ -258,6 +279,59 @@ class Config:
             raise GatewayError("Enter the private VPN interface name, for example tun0 or wg0.")
         if not isinstance(self.port, int) or not 1024 <= self.port <= 65535:
             raise GatewayError("Choose a local TCP port from 1024 to 65535.")
+
+        if wg_path := extract_wireguard_config_path(self.command):
+            if self.interface != "auto":
+                raise GatewayError("Built-in WireGuard mode uses automatic proxy detection. Set VPN interface to auto.")
+            if self.terminal:
+                raise GatewayError("Built-in WireGuard mode runs automatically without a terminal window.")
+            cfg_path = Path(wg_path).expanduser().resolve()
+            try:
+                parse_wireguard_config(cfg_path)
+            except (ValueError, OSError) as error:
+                raise GatewayError(str(error)) from error
+            return LaunchSpec(
+                argv=[sys.executable, str(ROOT / "wg_runner.py")],
+                executable=sys.executable,
+                directory=None,
+                builtin="wireguard",
+                config_file=cfg_path,
+            )
+
+        if ovpn := extract_openvpn_command(self.command):
+            ovpn_path, ask_auth = ovpn
+            openvpn_bin = shutil.which("openvpn", path=SYSTEM_PATH)
+            if not openvpn_bin:
+                raise GatewayError(
+                    "OpenVPN is not installed. Install the openvpn package "
+                    "(for example sudo dnf install openvpn or sudo apt install openvpn)."
+                )
+            resolved_exe = os.path.abspath(openvpn_bin)
+            cfg_path = Path(ovpn_path).expanduser().resolve()
+            try:
+                info = inspect_ovpn(cfg_path)
+            except (ValueError, OSError) as error:
+                raise GatewayError(str(error)) from error
+            want_terminal = bool(self.terminal or ask_auth)
+            auth_path: Path | None = None
+            argv = [resolved_exe, "--config", str(cfg_path)]
+            if info.needs_auth and not info.has_auth_file and not want_terminal:
+                if has_saved_openvpn_auth(cfg_path):
+                    auth_path = openvpn_auth_path(cfg_path)
+                    argv.extend(["--auth-user-pass", f"{RUNTIME}/openvpn.auth"])
+                else:
+                    raise GatewayError(
+                        "This OpenVPN profile requires a username and password. "
+                        "Enter your credentials in the OpenVPN tab or choose 'Ask in a terminal window'."
+                    )
+            return LaunchSpec(
+                argv=argv,
+                executable=resolved_exe,
+                directory=cfg_path.parent,
+                builtin="openvpn",
+                config_file=cfg_path,
+                auth_file=auth_path,
+            )
 
         explicit_dir = bool(self.directory.strip())
         folder = self.working_directory()
@@ -538,6 +612,8 @@ class Gateway:
         self.serving = False
         self.vpn_interface = None
         self._holder = None
+        self._launch = None
+        self.upstream_udp_supported = None
         self.proxy = None
         self.relay = None
         self.relay_inode = None
@@ -613,6 +689,8 @@ class Gateway:
         if "VPNDOCK_EXPORT_SOCKET" in os.environ or "VPNDOCK_EXPORT_PORT" in os.environ:
             raise GatewayError("Open VPN Dock directly and enter Proxy A in the SOCKS5 field.")
         launch = self.config.resolve_launch()
+        self._launch = launch
+        self.upstream_udp_supported = None
         upstream = Upstream.parse(self.config.upstream)
         self.tools = dependencies()
         if (upstream and upstream.host.lower().rstrip(".") in {"127.0.0.1", "localhost"}
@@ -631,6 +709,12 @@ class Gateway:
         self._install_kill_switch()
         if upstream:
             self.uplink_processes = start_chained(self, upstream, stop)
+            if launch.builtin == "wireguard" and self.upstream_udp_supported is False:
+                self.output(
+                    "VPN Dock",
+                    "Warning: WireGuard requires UDP, but Upstream SOCKS5 is TCP-only. "
+                    "Use OpenVPN (TCP) or leave Upstream SOCKS5 empty for direct mode.",
+                )
         else:
             self.uplink_processes = [self._spawn("Uplink", [
                 self.tools["pasta"], "-f", "--config-net", "--no-map-gw", "--no-netns-quit", "-4",
@@ -804,28 +888,59 @@ class Gateway:
         read_fd, write_fd = os.pipe()
         stdin = subprocess.DEVNULL
         try:
-            folder = launch.directory if launch.directory is not None else HOME
-            try:
-                keyring = self.files.enter_context(desktop_keyring(launch.executable))
-                profile = self.files.enter_context(desktop_profile(launch.executable))
-                ensure_desktop_icon_alias(launch.executable)
-                mounts = desktop_mounts(
-                    self.desktop_work, RESOLVER,
-                    CHAIN_UPLINK if self.config.upstream else UPLINK,
-                    working_directory=str(launch.directory) if launch.directory is not None else None,
-                    require_display=self.config.terminal,
-                    executable=launch.executable,
-                    command_args=launch.argv,
-                    keyring=keyring, profile=profile,
-                )
-                run_args = (
-                    terminal_command(launch.argv, working_directory=folder)
-                    if self.config.terminal else launch.argv
-                )
-                if keyring is not None:
-                    stdin = keyring.unlock_pipe()
-            except DesktopError as error:
-                raise GatewayError(str(error)) from error
+            auth_dir = openvpn_auth_dir()
+            if launch.builtin == "wireguard":
+                folder = HOME
+                try:
+                    wg_profile = parse_wireguard_config(launch.config_file)
+                    wg_cfg = build_singbox_wireguard_config(wg_profile, listen_port=WG_PROXY_PORT)
+                    wg_json = self.desktop_work / "wg-singbox.json"
+                    fd = os.open(wg_json, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                        json.dump(wg_cfg, stream)
+                    mounts = desktop_mounts(
+                        self.desktop_work, RESOLVER,
+                        CHAIN_UPLINK if self.config.upstream else UPLINK,
+                        working_directory=None,
+                        require_display=False,
+                        executable=None,
+                        command_args=(),
+                        keyring=None, profile=None,
+                        sing_box=self.tools["sing-box"],
+                        protected_extra=(auth_dir,),
+                        minimal=True,
+                    )
+                    run_args = [sys.executable, str(ROOT / "wg_runner.py"), f"{RUNTIME}/sing-box", str(wg_json)]
+                    self.output("VPN Dock", f"Starting built-in WireGuard ({summarize_wireguard_profile(wg_profile)}).")
+                except (DesktopError, ValueError, OSError) as error:
+                    raise GatewayError(str(error)) from error
+            else:
+                ovpn_parsed = extract_openvpn_command(self.config.command) if launch.builtin == "openvpn" else None
+                use_terminal = bool(self.config.terminal or (ovpn_parsed and ovpn_parsed[1]))
+                folder = launch.directory if launch.directory is not None else HOME
+                try:
+                    keyring = self.files.enter_context(desktop_keyring(launch.executable))
+                    profile = self.files.enter_context(desktop_profile(launch.executable))
+                    ensure_desktop_icon_alias(launch.executable)
+                    mounts = desktop_mounts(
+                        self.desktop_work, RESOLVER,
+                        CHAIN_UPLINK if self.config.upstream else UPLINK,
+                        working_directory=str(launch.directory) if launch.directory is not None else None,
+                        require_display=use_terminal,
+                        executable=launch.executable,
+                        command_args=launch.argv,
+                        keyring=keyring, profile=profile,
+                        openvpn_auth=launch.auth_file,
+                        protected_extra=(auth_dir,),
+                    )
+                    run_args = (
+                        terminal_command(launch.argv, working_directory=folder)
+                        if use_terminal else launch.argv
+                    )
+                    if keyring is not None:
+                        stdin = keyring.unlock_pipe()
+                except DesktopError as error:
+                    raise GatewayError(str(error)) from error
             command = [
                 self.tools["bwrap"], "--userns", str(user), "--uid", "0", "--gid", "0",
                 "--unshare-net", "--unshare-pid", "--die-with-parent",

@@ -217,3 +217,108 @@ button.dock-start {
   color: @view_fg_color;
   background-color: transparent;
 }
+
+.selected-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid mix(@window_bg_color, @dock_teal, .45);
+  background-color: mix(@window_bg_color, @dock_teal, .14);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.selected-pill.empty {
+  border-color: @borders;
+  background-color: alpha(@window_fg_color, .05);
+  color: alpha(currentColor, .75);
+  font-weight: 500;
+}
+
+.category-bar {
+  margin-top: 2px;
+}
+
+.category-tab {
+  min-height: 32px;
+  padding: 4px 7px;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.category-tab:checked {
+  background-color: mix(@window_bg_color, @dock_teal, .24);
+  color: @window_fg_color;
+  border-color: mix(@window_bg_color, @dock_teal, .72);
+}
+
+.shortcut-tile {
+  padding: 4px 6px;
+  border: 1px solid @borders;
+  border-radius: 10px;
+  background-color: alpha(@window_fg_color, .035);
+}
+
+.shortcut-tile:hover {
+  background-color: alpha(@window_fg_color, .065);
+}
+
+.shortcut-tile.active {
+  border-color: mix(@window_bg_color, @dock_teal, .78);
+  background-color: mix(@window_bg_color, @dock_teal, .18);
+}
+
+.shortcut-select {
+  padding: 4px 6px;
+  min-width: 145px;
+}
+
+.shortcut-name {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.shortcut-badge {
+  color: alpha(currentColor, .72);
+  font-size: 11px;
+}
+
+.shortcut-launch {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0 6px;
+  border-radius: 8px;
+}
+
+.shortcut-launch:hover {
+  background-color: mix(@window_bg_color, @dock_teal, .26);
+}
+
+.config-summary-card {
+  padding: 9px 11px;
+  border: 1px solid @borders;
+  border-radius: 10px;
+  background-color: alpha(@window_fg_color, .04);
+}
+
+.config-auth-box {
+  padding: 9px 11px;
+  border: 1px solid @borders;
+  border-radius: 10px;
+  background-color: alpha(@window_fg_color, .03);
+}
+
+.advanced-list {
+  background-color: alpha(@window_fg_color, .025);
+  border: 1px solid @borders;
+  border-radius: 10px;
+}
+
+.advanced-inner {
+  padding: 10px 12px 12px;
+}
+
+.subtle-heading {
+  font-size: 12px;
+  font-weight: 700;
+  color: alpha(currentColor, .78);
+}
