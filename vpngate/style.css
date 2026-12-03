@@ -183,6 +183,17 @@ button.dock-start {
   opacity: 1;
 }
 
+.saved-vpn-launch {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 4px;
+  border-radius: 999px;
+}
+
+.saved-vpn-launch:hover {
+  background-color: mix(@window_bg_color, @dock_teal, .26);
+}
+
 .version-pill {
   padding: 2px 8px;
   border-radius: 999px;
@@ -305,20 +316,4 @@ button.dock-start {
   border: 1px solid @borders;
   border-radius: 10px;
   background-color: alpha(@window_fg_color, .03);
-}
-
-.advanced-list {
-  background-color: alpha(@window_fg_color, .025);
-  border: 1px solid @borders;
-  border-radius: 10px;
-}
-
-.advanced-inner {
-  padding: 10px 12px 12px;
-}
-
-.subtle-heading {
-  font-size: 12px;
-  font-weight: 700;
-  color: alpha(currentColor, .78);
 }

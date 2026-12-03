@@ -97,8 +97,8 @@ HELP_SECTIONS = (
              "Choose any standard WireGuard .conf file to run directly with VPN Dock's built-in sing-box engine (no external wireproxy binary needed)."),
             ("3. OpenVPN (.ovpn)",
              "Choose any .ovpn profile with one click, enter optional username/password saved privately with chmod 600 (or ask in a terminal window), and connect."),
-            ("4. Special VPNs",
-             "Quick shortcuts for specialized circumvention VPN apps such as Lantern, Outline, Cloudflare WARP, and Psiphon."),
+            ("4. Special VPNs & custom commands",
+             "Quick shortcuts for specialized circumvention VPN apps such as Lantern, Outline, Cloudflare WARP, and Psiphon — plus Add custom command… to save any custom CLI/terminal VPN launcher directly here."),
             ("5. Proxy Apps",
              "Shortcuts for proxy-based clients that expose a local SOCKS5 or HTTP listener — such as v2rayN, Carburetor (Tor), Throne, Hiddify, NekoBox, and Clash Verge. Runs with VPN interface set to auto."),
         ),
@@ -119,8 +119,8 @@ HELP_SECTIONS = (
     (
         "CLI & terminal VPN guides",
         (
-            ("wireproxy (optional manual CLI)",
-             "Prefer the WireGuard tab for standard .conf files, or open Advanced → Terminal command… and paste commands such as cd /path/to/WireProxy && ./wireproxy --config \"/path/to/profile.conf\". VPN Dock extracts the cd directory into Working folder, mounts referenced config files read-only inside the sandbox, and detects loopback SOCKS5 listeners automatically."),
+            ("wireproxy & custom terminal commands",
+             "Prefer the WireGuard tab for standard .conf files, or open Special → Add custom command… and save commands such as cd /path/to/WireProxy && ./wireproxy --config \"/path/to/profile.conf\". VPN Dock extracts the cd directory into Working folder, mounts referenced config files read-only inside the sandbox, and saves your shortcut inside Special."),
             ("OpenVPN hooks & kernel DCO compatibility",
              "Both the 1-click OpenVPN tab and manual openvpn commands automatically supply benign no-op /etc/openvpn/update-resolv-conf and update-systemd-resolved hooks, automatically disable incompatible kernel DCO (--disable-dco) inside rootless namespaces, recognize both tun and ovpn DCO interfaces, and support Run in terminal window or --auth-user-pass auth.txt (chmod 600)."),
             ("Upstream SOCKS5: TCP vs UDP (WireGuard & OpenVPN)",
@@ -258,8 +258,8 @@ class Activity:
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="VPN Dock", default_width=840, default_height=800)
-        self.set_size_request(590, 520)
+        super().__init__(application=app, title="VPN Dock", default_width=820, default_height=720)
+        self.set_size_request(590, 480)
         self.add_css_class("vpn-dock")
         self._stop = None
         self._gateway = None
@@ -270,6 +270,10 @@ class Window(Adw.ApplicationWindow):
         self._ready_once = False
         self._saved = load_settings()
         self._saved_clients = self._saved.saved_clients
+        self._command = self._saved.command.strip()
+        self._folder = self._saved.folder
+        self._interface = self._saved.interface or "auto"
+        self._run_in_terminal = bool(self._saved.terminal)
         self._desktop_icons = None
         self._syncing_ui = False
         self._loaded_ovpn_path = None
@@ -352,11 +356,10 @@ class Window(Adw.ApplicationWindow):
         self.overlay.set_child(stack(header, scroll, footer))
 
         self.refresh_shortcuts()
-        initial_category = infer_category(self._saved.command) if self._saved.command.strip() else CATEGORY_VPN_APPS
-        self.set_category(initial_category)
+        self.set_category(self._initial_category())
         self._sync_selection_ui()
         initial_detail = ("VPN client selected. Start when ready."
-                          if self._saved.command.strip() else "Choose a VPN app, proxy app, or config file to start.")
+                          if self._command else "Choose a VPN app, proxy app, or config file to start.")
         self._set_status("idle", "Idle", initial_detail)
 
     def _build_client_widgets(self):
@@ -496,24 +499,27 @@ class Window(Adw.ApplicationWindow):
         )
         self.category_stack.add_named(ovpn_page, CATEGORY_OPENVPN)
 
-        # Page 4: Special VPNs (Lantern, Outline, Psiphon, WARP)
+        # Page 4: Special VPNs & custom commands (Lantern, Outline, Psiphon, custom CLI/terminal)
         self.special_apps_box = self._shortcut_flowbox()
         self.special_apps_empty = label(
-            "No specialized VPN apps (such as Lantern or Outline) detected. Use Browse below to select one.",
+            "No specialized VPN apps detected. Use Add custom command… below to save any CLI or terminal VPN command here.",
             "dock-muted", wrap=True,
         )
         self.special_apps_saved_box = self._pill_flowbox()
-        special_all_btn = action_button("All installed apps…", "view-grid-symbolic")
-        special_all_btn.connect("clicked", self._installed_apps)
+        self.custom_cmd_btn = action_button("Add custom command…", "utilities-terminal-symbolic")
+        self.custom_cmd_btn.set_tooltip_text("Save and run a custom CLI or terminal VPN command inside Special")
+        self.custom_cmd_btn.connect("clicked", self._custom_command_dialog)
         special_browse_btn = action_button("Browse executable…", "document-open-symbolic")
         special_browse_btn.connect("clicked", self._browse_executable)
+        special_all_btn = action_button("All installed apps…", "view-grid-symbolic")
+        special_all_btn.connect("clicked", self._installed_apps)
         special_page = stack(
-            label("Specialized circumvention VPNs (such as Lantern) with persistent device identity and isolated cache.",
+            label("Specialized VPNs (such as Lantern) and saved custom CLI / terminal commands.",
                   "dock-muted", wrap=True),
             self.special_apps_box,
             self.special_apps_empty,
             self.special_apps_saved_box,
-            row(special_all_btn, special_browse_btn, spacing=8),
+            row(self.custom_cmd_btn, special_browse_btn, special_all_btn, spacing=8),
             spacing=8,
         )
         self.category_stack.add_named(special_page, CATEGORY_SPECIAL)
@@ -541,11 +547,6 @@ class Window(Adw.ApplicationWindow):
         )
         self.category_stack.add_named(proxy_page, CATEGORY_PROXY_APPS)
 
-        # Recent shortcuts strip across all categories
-        self.recent_label = label("Recent", "subtle-heading")
-        self.saved_box = self._pill_flowbox()
-        self.recent_strip = stack(self.recent_label, self.saved_box, spacing=5)
-
         # Connection settings
         self.port = Gtk.SpinButton.new_with_range(1024, 65535, 1)
         self.port.set_value(self._saved.port)
@@ -559,62 +560,12 @@ class Window(Adw.ApplicationWindow):
         upstream_field = stack(label("Upstream SOCKS5 (optional)", "field-name"), self.upstream, spacing=6)
         upstream_field.set_hexpand(True)
 
-        # Collapsible Advanced & Custom Command panel (preserves 100% power-user controls)
-        self.command = Gtk.Entry(placeholder_text="Executable path with arguments", hexpand=True)
-        self.command.add_css_class("dock-code")
-        self.command.set_text(self._saved.command)
-        self.command.connect("activate", self._toggle_gateway)
-        self.command.connect("changed", self._on_command_changed)
-        self.browse = action_button("Browse", "document-open-symbolic")
-        self.browse.connect("clicked", self._browse_executable)
-        self.installed = action_button("Installed apps", "view-grid-symbolic")
-        self.installed.connect("clicked", self._installed_apps)
-        self.terminal = action_button("Terminal command…", "utilities-terminal-symbolic")
-        self.terminal.connect("clicked", self._terminal_command)
-        self.folder = Gtk.Entry(placeholder_text="Working folder (defaults to home)", hexpand=True)
-        self.folder.set_text(self._saved.folder)
-        self.browse_folder = action_button("Folder", "folder-open-symbolic")
-        self.browse_folder.set_tooltip_text("Choose working folder")
-        self.browse_folder.connect("clicked", self._browse_folder)
-        self.run_in_terminal = Gtk.CheckButton(label="Run in terminal window")
-        self.run_in_terminal.set_active(self._saved.terminal)
-        self.run_in_terminal.set_tooltip_text(
-            "Open a terminal window inside the private network for interactive CLI VPNs"
-        )
-        self.interface = Gtk.Entry(text=self._saved.interface, hexpand=True, max_length=15)
-        self.interface.add_css_class("dock-code")
-        interface_field = stack(label("VPN interface (optional)", "field-name"), self.interface, spacing=6)
-
-        advanced_content = stack(
-            label("Custom command", "field-name"),
-            self.command,
-            row(self.installed, self.browse, self.terminal, spacing=8),
-            row(self.folder, self.browse_folder, spacing=8),
-            self.run_in_terminal,
-            interface_field,
-            label("Leave Upstream SOCKS5 empty for direct access. A SOCKS5 uplink carries TCP, DNS, and UDP when supported.",
-                  "dock-muted", wrap=True),
-            spacing=8,
-        )
-        advanced_content.add_css_class("advanced-inner")
-        self.advanced_row = Adw.ExpanderRow(
-            title="Advanced &amp; custom command",
-            subtitle="Raw CLI command, working folder, terminal mode, and VPN interface",
-        )
-        self.advanced_row.add_row(advanced_content)
-        advanced_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
-        advanced_list.add_css_class("boxed-list")
-        advanced_list.add_css_class("advanced-list")
-        advanced_list.append(self.advanced_row)
-
         header_row = row(client_title, self.selected_badge, spacer, compatibility, spacing=8)
         self.config = stack(
             header_row,
             self.category_bar,
             self.category_stack,
-            self.recent_strip,
             row(port_field, upstream_field, spacing=12),
-            advanced_list,
             spacing=10,
         )
         self.config.add_css_class("dock-card")
@@ -651,10 +602,17 @@ class Window(Adw.ApplicationWindow):
             return
         self.category_stack.set_visible_child_name(category)
 
-    def _on_command_changed(self, *_):
-        if self._syncing_ui:
-            return
-        self._sync_selection_ui()
+    def _category_for_command(self, cmd: str) -> str:
+        cleaned = cmd.strip()
+        if not cleaned:
+            return CATEGORY_VPN_APPS
+        for saved in self._saved_clients:
+            if saved.command.strip() == cleaned and saved.category in ALL_CATEGORIES:
+                return saved.category
+        return infer_category(cleaned)
+
+    def _initial_category(self) -> str:
+        return self._category_for_command(self._command)
 
     def _endpoint_row(self, title, scheme):
         address = label("", "endpoint-address", wrap=True)
@@ -828,44 +786,43 @@ class Window(Adw.ApplicationWindow):
         select.set_tooltip_text(item.command)
         select.set_child(row(client_icon_widget(item.icon, 18), label(item.name), spacing=6))
         select.connect("clicked", self._select_saved_client, item)
+        launch = Gtk.Button.new_from_icon_name("media-playback-start-symbolic")
+        launch.set_has_frame(False)
+        launch.add_css_class("saved-vpn-launch")
+        launch.set_tooltip_text(f"Connect with {item.name}")
+        launch.connect("clicked", self._launch_saved_client, item)
         remove = Gtk.Button.new_from_icon_name("window-close-symbolic")
         remove.set_has_frame(False)
         remove.add_css_class("saved-vpn-remove")
         remove.set_tooltip_text(f"Remove {item.name}")
         remove.connect("clicked", self._remove_saved_client, item.command)
         pill.append(select)
+        pill.append(launch)
         pill.append(remove)
         return pill
 
     def _rebuild_shortcut_boxes(self):
-        active_cmd = self.command.get_text().strip()
+        active_cmd = self._command
         pairs = (
-            (self.vpn_apps_box, self.vpn_apps_empty, CATEGORY_VPN_APPS, False),
-            (self.special_apps_box, self.special_apps_empty, CATEGORY_SPECIAL, False),
-            (self.proxy_apps_box, self.proxy_apps_empty, CATEGORY_PROXY_APPS, True),
+            (self.vpn_apps_box, self.vpn_apps_empty, CATEGORY_VPN_APPS),
+            (self.special_apps_box, self.special_apps_empty, CATEGORY_SPECIAL),
+            (self.proxy_apps_box, self.proxy_apps_empty, CATEGORY_PROXY_APPS),
         )
-        for box, empty_lbl, category, check_saved in pairs:
+        for box, empty_lbl, category in pairs:
             _clear_container(box)
             items = self._shortcuts_by_category.get(category, ())
             for item in items:
                 box.append(self._build_shortcut_tile(item, active_cmd))
             box.set_visible(bool(items))
-            has_saved = False
-            if check_saved:
-                known = {item.command.strip() for item in items}
-                has_saved = any(
-                    (c.category or infer_category(c.command)) == category and c.command.strip() not in known
-                    for c in self._saved_clients
-                )
+            known = {item.command.strip() for item in items}
+            has_saved = any(
+                (c.category or infer_category(c.command)) == category and c.command.strip() not in known
+                for c in self._saved_clients
+            )
             empty_lbl.set_visible(not items and not has_saved)
 
     def _rebuild_saved_clients(self):
-        active_cmd = self.command.get_text().strip()
-        _clear_container(self.saved_box)
-        self.recent_strip.set_visible(bool(self._saved_clients))
-        for item in self._saved_clients:
-            self.saved_box.append(self._build_saved_pill(item, active_cmd))
-
+        active_cmd = self._command
         category_boxes = (
             (self.vpn_apps_saved_box, CATEGORY_VPN_APPS),
             (self.wg_saved_box, CATEGORY_WIREGUARD),
@@ -911,6 +868,11 @@ class Window(Adw.ApplicationWindow):
         )
         self.set_category(category)
 
+    def _launch_saved_client(self, _, item: SavedClient):
+        self._select_saved_client(None, item)
+        if self._stop is None:
+            self._toggle_gateway()
+
     def _remove_saved_client(self, _, command):
         self._saved_clients = remove_saved_client(self._saved_clients, command)
         self._sync_selection_ui()
@@ -928,8 +890,8 @@ class Window(Adw.ApplicationWindow):
                 entry_name = fallback_name
             if not entry_icon:
                 entry_icon = fallback_icon
-        entry_terminal = self.run_in_terminal.get_active() if terminal is None else bool(terminal)
-        resolved_category = category or infer_category(cleaned)
+        entry_terminal = self._run_in_terminal if terminal is None else bool(terminal)
+        resolved_category = category or self._category_for_command(cleaned)
         self._saved_clients = upsert_saved_client(
             self._saved_clients,
             SavedClient(
@@ -949,13 +911,13 @@ class Window(Adw.ApplicationWindow):
         sanitized_upstream = sanitize_upstream(raw_upstream)
         upstream = self._saved.upstream if sanitized_upstream is None else sanitized_upstream
         updated = Settings(
-            command=self.command.get_text().strip(),
-            folder=self.folder.get_text(),
-            interface=self.interface.get_text().strip() or "auto",
+            command=self._command,
+            folder=self._folder,
+            interface=self._interface.strip() or "auto",
             port=self.port.get_value_as_int(),
             upstream=upstream,
             saved_clients=self._saved_clients,
-            terminal=self.run_in_terminal.get_active(),
+            terminal=self._run_in_terminal,
         )
         if updated != self._saved:
             try:
@@ -965,33 +927,30 @@ class Window(Adw.ApplicationWindow):
             else:
                 self._saved = updated
 
-    def _save_client(self, command, folder, *, name=None, icon=None, terminal=None, category=None):
-        self._syncing_ui = True
+    def _save_client(self, command, folder, *, name=None, icon=None, terminal=None, category=None, interface=None):
+        cleaned = command.strip()
+        self._command = cleaned
+        self._folder = folder
+        tokens = command_head_tokens(cleaned)
         try:
-            self.command.set_text(command)
-            self.folder.set_text(folder)
-            tokens = command_head_tokens(command)
-            try:
-                is_flatpak = flatpak_target(tokens) is not None
-            except ValueError:
-                is_flatpak = False
-            is_wg = extract_wireguard_config_path(command) is not None
-            resolved_cat = category or infer_category(command)
-            if is_flatpak or is_wg or resolved_cat == CATEGORY_PROXY_APPS:
-                if self.interface.get_text().strip() != "auto":
-                    self.interface.set_text("auto")
-            if is_flatpak or is_wg:
-                self.run_in_terminal.set_active(False)
-                effective_terminal = False
-            else:
-                if terminal is not None:
-                    self.run_in_terminal.set_active(bool(terminal))
-                effective_terminal = self.run_in_terminal.get_active()
-        finally:
-            self._syncing_ui = False
+            is_flatpak = flatpak_target(tokens) is not None
+        except ValueError:
+            is_flatpak = False
+        is_wg = extract_wireguard_config_path(cleaned) is not None
+        resolved_cat = category or self._category_for_command(cleaned)
+        if interface is not None:
+            self._interface = interface.strip() or "auto"
+        elif is_flatpak or is_wg or resolved_cat == CATEGORY_PROXY_APPS:
+            self._interface = "auto"
+        else:
+            self._interface = "auto"
+        if is_flatpak or is_wg:
+            self._run_in_terminal = False
+        elif terminal is not None:
+            self._run_in_terminal = bool(terminal)
 
         self._record_saved_client(
-            command, folder, name=name, icon=icon, terminal=effective_terminal, category=resolved_cat,
+            cleaned, folder, name=name, icon=icon, terminal=self._run_in_terminal, category=resolved_cat,
         )
         self._sync_selection_ui()
         self._persist_settings()
@@ -999,7 +958,7 @@ class Window(Adw.ApplicationWindow):
             self._set_status("idle", "Idle", "VPN client selected. Start when ready.")
 
     def _sync_selection_ui(self):
-        cmd = self.command.get_text().strip()
+        cmd = self._command
         self._rebuild_shortcut_boxes()
         self._rebuild_saved_clients()
         self._sync_selected_badge(cmd)
@@ -1085,7 +1044,7 @@ class Window(Adw.ApplicationWindow):
 
         self._syncing_ui = True
         try:
-            effective_ask = bool(ask_auth or self.run_in_terminal.get_active())
+            effective_ask = bool(ask_auth or self._run_in_terminal)
             self.ovpn_ask_terminal.set_active(effective_ask)
             self.ovpn_creds_fields.set_visible(not effective_ask)
 
@@ -1108,7 +1067,7 @@ class Window(Adw.ApplicationWindow):
     def _on_ovpn_ask_toggled(self, checkbox):
         if self._syncing_ui:
             return
-        ovpn = extract_openvpn_command(self.command.get_text().strip())
+        ovpn = extract_openvpn_command(self._command)
         if ovpn is None:
             return
         cfg_path = ovpn[0]
@@ -1125,7 +1084,7 @@ class Window(Adw.ApplicationWindow):
         )
 
     def _save_ovpn_credentials_clicked(self, *_):
-        ovpn = extract_openvpn_command(self.command.get_text().strip())
+        ovpn = extract_openvpn_command(self._command)
         if ovpn is None:
             return
         cfg_path = Path(ovpn[0]).expanduser().resolve()
@@ -1141,7 +1100,7 @@ class Window(Adw.ApplicationWindow):
         self.overlay.add_toast(Adw.Toast(title="OpenVPN credentials saved privately."))
 
     def _clear_ovpn_credentials_clicked(self, *_):
-        ovpn = extract_openvpn_command(self.command.get_text().strip())
+        ovpn = extract_openvpn_command(self._command)
         if ovpn is None:
             return
         clear_openvpn_auth(ovpn[0])
@@ -1188,16 +1147,21 @@ class Window(Adw.ApplicationWindow):
             "Enter your OpenVPN username and password in the OpenVPN tab, or check 'Ask for credentials in a terminal window'."
         )
 
-    def _apply_client(self, command, folder, *, terminal=None, category=None):
-        use_terminal = self.run_in_terminal.get_active() if terminal is None else bool(terminal)
+    def _apply_client(self, command, folder, *, name=None, icon=None, terminal=None, category=None, interface="auto"):
+        use_terminal = self._run_in_terminal if terminal is None else bool(terminal)
+        iface = (interface or "auto").strip() or "auto"
         try:
-            Config(command, "auto", 1089, folder, terminal=use_terminal).resolve_launch()
+            Config(command, iface, 1089, folder, terminal=use_terminal).resolve_launch()
         except SandboxedPackageError as error:
             self.show_error_dialog("Choose a native VPN client", error)
+            return False
         except (GatewayError, ValueError, OSError) as error:
             self._set_status("error", "Cannot use this launcher", str(error))
-        else:
-            self._save_client(command, folder, terminal=use_terminal, category=category)
+            return False
+        self._save_client(
+            command, folder, name=name, icon=icon, terminal=use_terminal, category=category, interface=iface,
+        )
+        return True
 
     def _apply_desktop(self, app, *, switch_category=True):
         try:
@@ -1264,9 +1228,6 @@ class Window(Adw.ApplicationWindow):
         dialog.connect("response", response)
         dialog.show()
 
-    def _browse_folder(self, *_):
-        self._choose_folder(self, self.folder.set_text, self.folder.get_text().strip())
-
     def _browse_executable(self, *_):
         self._open_executable_chooser(forced_category=None)
 
@@ -1280,17 +1241,17 @@ class Window(Adw.ApplicationWindow):
             if path.suffix == ".desktop" and (app := desktop_type.new_from_filename(filename)):
                 self._apply_desktop(app, switch_category=(forced_category is None))
             else:
-                cat = forced_category or infer_category(shlex.quote(filename))
+                cat = forced_category or self._category_for_command(shlex.quote(filename))
                 term = False if cat == CATEGORY_PROXY_APPS else None
-                self._apply_client(shlex.quote(filename), str(path.parent), terminal=term, category=cat)
-                if forced_category is not None:
-                    self.set_category(forced_category)
+                if self._apply_client(shlex.quote(filename), str(path.parent), terminal=term, category=cat):
+                    if forced_category is not None:
+                        self.set_category(forced_category)
 
-        self._choose_file("Choose VPN executable", (), selected, initial_dir=self.folder.get_text().strip())
+        self._choose_file("Choose VPN executable", (), selected, initial_dir=self._folder.strip())
 
     def _browse_wireguard(self, *_):
-        wg_current = extract_wireguard_config_path(self.command.get_text().strip())
-        initial_dir = str(Path(wg_current).expanduser().parent) if wg_current else self.folder.get_text().strip()
+        wg_current = extract_wireguard_config_path(self._command)
+        initial_dir = str(Path(wg_current).expanduser().parent) if wg_current else self._folder.strip()
 
         def selected(filename):
             try:
@@ -1317,10 +1278,10 @@ class Window(Adw.ApplicationWindow):
         )
 
     def _browse_ovpn(self, *_):
-        ovpn_current = extract_openvpn_command(self.command.get_text().strip())
+        ovpn_current = extract_openvpn_command(self._command)
         initial_dir = (
             str(Path(ovpn_current[0]).expanduser().parent)
-            if ovpn_current else self.folder.get_text().strip()
+            if ovpn_current else self._folder.strip()
         )
 
         def selected(filename):
@@ -1350,51 +1311,90 @@ class Window(Adw.ApplicationWindow):
             initial_dir=initial_dir,
         )
 
-    def _terminal_command(self, *_):
+    def _custom_command_dialog(self, *_):
+        known_auto = {s.command.strip() for group in self._shortcuts_by_category.values() for s in group}
+        editing_special = next(
+            (c for c in self._saved_clients
+             if c.command.strip() == self._command
+             and c.category == CATEGORY_SPECIAL
+             and c.command.strip() not in known_auto),
+            None,
+        )
         dialog = Adw.MessageDialog(
-            transient_for=self, heading="Terminal command",
-            body="Enter or paste a command (including optional leading cd /folder lines or &&), and choose its working folder.",
+            transient_for=self, heading="Custom command",
+            body="Enter a CLI or shell command (including optional leading cd /folder lines or &&) to save under Special.",
+        )
+        name_entry = Gtk.Entry(
+            text=editing_special.name if editing_special else "",
+            placeholder_text="Shortcut name (optional, e.g. My custom VPN)",
+            hexpand=True,
         )
         buffer = Gtk.TextBuffer()
-        buffer.set_text(self.command.get_text())
+        buffer.set_text(editing_special.command if editing_special else "")
         command_view = Gtk.TextView(
             buffer=buffer, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR,
             left_margin=8, right_margin=8, top_margin=6, bottom_margin=6, accepts_tab=False,
         )
         command_scroll = Gtk.ScrolledWindow(
-            child=command_view, min_content_height=72, min_content_width=420,
+            child=command_view, min_content_height=76, min_content_width=420,
             hscrollbar_policy=Gtk.PolicyType.NEVER,
         )
         command_scroll.add_css_class("dock-code")
         command_scroll.add_css_class("terminal-command-view")
-        folder = Gtk.Entry(
-            text=self.folder.get_text(),
+        folder_entry = Gtk.Entry(
+            text=editing_special.folder if editing_special else "",
             placeholder_text="Working folder (optional; extracted from cd if used)",
             hexpand=True,
         )
         browse_dir = action_button("Browse", "folder-open-symbolic")
         browse_dir.set_tooltip_text("Choose working folder")
-        browse_dir.connect("clicked", lambda *_: self._choose_folder(dialog, folder.set_text, folder.get_text().strip()))
+        browse_dir.connect("clicked", lambda *_: self._choose_folder(dialog, folder_entry.set_text, folder_entry.get_text().strip()))
+        iface_entry = Gtk.Entry(
+            text=self._interface if editing_special else "auto",
+            placeholder_text="auto",
+            hexpand=True,
+            max_length=15,
+        )
+        iface_entry.add_css_class("dock-code")
         terminal_check = Gtk.CheckButton(label="Run in terminal window")
-        terminal_check.set_active(self.run_in_terminal.get_active())
-        dialog.set_extra_child(stack(command_scroll, row(folder, browse_dir, spacing=8), terminal_check, spacing=8))
+        terminal_check.set_active(editing_special.terminal if editing_special else False)
+        dialog.set_extra_child(stack(
+            name_entry,
+            command_scroll,
+            row(folder_entry, browse_dir, spacing=8),
+            row(label("VPN interface", "field-name"), iface_entry, spacing=8),
+            terminal_check,
+            spacing=8,
+        ))
         dialog.add_response("cancel", "Cancel")
-        dialog.add_response("use", "Use command")
+        dialog.add_response("use", "Save &amp; select")
         dialog.set_default_response("use")
 
         def respond(_, response):
             if response != "use":
                 return
             raw_command = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
-            raw_folder = folder.get_text().strip()
+            raw_folder = folder_entry.get_text().strip()
+            custom_name = name_entry.get_text().strip()
+            iface = iface_entry.get_text().strip() or "auto"
             try:
                 cleaned_command, effective_folder = normalize_terminal_input(raw_command, raw_folder)
             except (GatewayError, ValueError, OSError) as error:
                 self._set_status("error", "Cannot use this launcher", str(error))
                 return
-            cat = infer_category(cleaned_command)
-            self._apply_client(cleaned_command, effective_folder, terminal=terminal_check.get_active(), category=cat)
-            self.set_category(cat)
+            if not cleaned_command:
+                self._set_status("error", "Cannot use this launcher", "Enter a custom command first.")
+                return
+            if self._apply_client(
+                cleaned_command,
+                effective_folder,
+                name=custom_name,
+                icon="utilities-terminal-symbolic",
+                terminal=terminal_check.get_active(),
+                category=CATEGORY_SPECIAL,
+                interface=iface,
+            ):
+                self.set_category(CATEGORY_SPECIAL)
 
         dialog.connect("response", respond)
         dialog.present()
@@ -1454,15 +1454,14 @@ class Window(Adw.ApplicationWindow):
             return
         try:
             find_sing_box()
-            command = self.command.get_text().strip()
+            command = self._command
             if not command:
-                self.command.grab_focus()
                 raise GatewayError("Choose a VPN app, proxy app, or config file first.")
             config = Config(
-                command=command, interface=self.interface.get_text().strip() or "auto",
-                port=self.port.get_value_as_int(), directory=self.folder.get_text(),
+                command=command, interface=self._interface.strip() or "auto",
+                port=self.port.get_value_as_int(), directory=self._folder,
                 upstream=self.upstream.get_text().strip(),
-                terminal=self.run_in_terminal.get_active(),
+                terminal=self._run_in_terminal,
             )
             self._prepare_openvpn_auth(config)
             config.resolve_launch()
@@ -1477,7 +1476,7 @@ class Window(Adw.ApplicationWindow):
             self._set_status("error", "Check settings", str(error))
             return
         self._record_saved_client(
-            command, config.directory, terminal=config.terminal, category=infer_category(command),
+            command, config.directory, terminal=config.terminal, category=self._category_for_command(command),
         )
         self._sync_selection_ui()
         self._persist_settings()
@@ -1537,7 +1536,7 @@ class Window(Adw.ApplicationWindow):
             self.start_button.remove_css_class("suggested-action")
         else:
             self.start_button.add_css_class("suggested-action")
-            self._sync_start_label(self.command.get_text().strip())
+            self._sync_start_label(self._command)
 
     def _request_stop(self):
         if self._stop is None or self._stop.is_set():

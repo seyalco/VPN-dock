@@ -483,7 +483,7 @@ class DesktopSupportTest(unittest.TestCase):
                 core.Config(command="/bin/true", interface=iface, port=1089).argv()
 
     def test_version_and_help_sections_cover_clients_and_protocols(self):
-        self.assertEqual(__version__, "0.10.0")
+        self.assertEqual(__version__, "0.10.1")
         self.assertGreaterEqual(len(ui.HELP_SECTIONS), 5)
         rendered = "\n".join(
             f"{title}\n" + "\n".join(f"{lead}: {detail}" for lead, detail in items)
@@ -509,6 +509,7 @@ class DesktopSupportTest(unittest.TestCase):
             "Run in terminal window",
             ".tcp.ovpn",
             "machine-id",
+            "Add custom command",
         ):
             self.assertIn(expected, rendered)
 

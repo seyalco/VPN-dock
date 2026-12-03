@@ -230,15 +230,28 @@ def _executable_names(executable):
     return {name for name in names if name}
 
 
+_ENV_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+
+
+def _unwrap_env_prefix(args):
+    if not args or Path(args[0]).name != "env":
+        return list(args)
+    for index, token in enumerate(args[1:], 1):
+        if token == "--":
+            return list(args[index + 1:])
+        if token in ("-i", "--ignore-environment") or _ENV_ASSIGNMENT.fullmatch(token):
+            continue
+        return list(args[index:]) if not token.startswith("-") else []
+    return []
+
+
 def _is_proton_client(executable):
     return bool(_executable_names(executable) & _PROTON_EXECUTABLES)
 
 
 def _nordvpn_daemon(command):
     """Find NordVPN's companion daemon when launching NordVPN GUI or CLI."""
-    from .validation import unwrap_env_prefix
-
-    unwrapped = unwrap_env_prefix(command)
+    unwrapped = _unwrap_env_prefix(command)
     if not unwrapped or not (_executable_names(unwrapped[0]) & _NORDVPN_EXECUTABLES):
         return None
     located = shutil.which("nordvpnd", path=SYSTEM_PATH)
@@ -813,6 +826,7 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
     is_lantern = False if minimal else bool(executable and _lantern_daemon([executable]))
     is_nordvpn = False if minimal else bool(executable and _nordvpn_daemon([executable]))
     is_proton = False if minimal else bool(executable and _is_proton_client(executable))
+    is_openvpn = bool(openvpn_auth is not None or (executable and "openvpn" in _executable_names(executable)))
 
     data = work / "desktop"
     data.mkdir(mode=0o700)
@@ -949,6 +963,7 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
                 if resolved not in args:
                     args.extend(("--tmpfs", resolved))
         args.extend(_stage_nm_vpn_plugins(data))
+    if not minimal or is_openvpn:
         args.extend(_stage_openvpn_scripts(data))
         args.extend(_stage_openvpn_wrapper(data))
 
@@ -1041,9 +1056,7 @@ def _publish_pid(directory, pid):
 
 def _lantern_daemon(command):
     """Find Lantern's companion daemon when launching the desktop client."""
-    from .validation import unwrap_env_prefix
-
-    unwrapped = unwrap_env_prefix(command)
+    unwrapped = _unwrap_env_prefix(command)
     try:
         executable = Path(unwrapped[0]).resolve(strict=True)
     except (OSError, IndexError):

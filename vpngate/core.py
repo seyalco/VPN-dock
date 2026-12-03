@@ -315,6 +315,8 @@ class Config:
             want_terminal = bool(self.terminal or ask_auth)
             auth_path: Path | None = None
             argv = [resolved_exe, "--config", str(cfg_path)]
+            if self.upstream.strip():
+                argv.extend(["--mssfix", "1280"])
             if info.needs_auth and not info.has_auth_file and not want_terminal:
                 if has_saved_openvpn_auth(cfg_path):
                     auth_path = openvpn_auth_path(cfg_path)
@@ -552,6 +554,8 @@ class BridgeHandler(socketserver.BaseRequestHandler):
                 self.request.settimeout(4)
                 if not self._tcp_only(upstream):
                     return
+                upstream.settimeout(30)
+                self.request.settimeout(30)
                 sockets = {self.request: upstream, upstream: self.request}
                 active = set(sockets)
                 while active and gate.ready.is_set():
@@ -917,11 +921,16 @@ class Gateway:
             else:
                 ovpn_parsed = extract_openvpn_command(self.config.command) if launch.builtin == "openvpn" else None
                 use_terminal = bool(self.config.terminal or (ovpn_parsed and ovpn_parsed[1]))
+                headless_ovpn = launch.builtin == "openvpn" and not use_terminal
                 folder = launch.directory if launch.directory is not None else HOME
                 try:
-                    keyring = self.files.enter_context(desktop_keyring(launch.executable))
-                    profile = self.files.enter_context(desktop_profile(launch.executable))
-                    ensure_desktop_icon_alias(launch.executable)
+                    if headless_ovpn:
+                        keyring = None
+                        profile = None
+                    else:
+                        keyring = self.files.enter_context(desktop_keyring(launch.executable))
+                        profile = self.files.enter_context(desktop_profile(launch.executable))
+                        ensure_desktop_icon_alias(launch.executable)
                     mounts = desktop_mounts(
                         self.desktop_work, RESOLVER,
                         CHAIN_UPLINK if self.config.upstream else UPLINK,
@@ -932,6 +941,7 @@ class Gateway:
                         keyring=keyring, profile=profile,
                         openvpn_auth=launch.auth_file,
                         protected_extra=(auth_dir,),
+                        minimal=headless_ovpn,
                     )
                     run_args = (
                         terminal_command(launch.argv, working_directory=folder)

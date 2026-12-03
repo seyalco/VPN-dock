@@ -248,6 +248,15 @@ class OpenVPNConfigAndAuthTest(unittest.TestCase):
             self.assertEqual(spec.builtin, "openvpn")
             self.assertEqual(spec.auth_file, auth_file)
             self.assertEqual(spec.argv[-2:], ["--auth-user-pass", f"{desktop.RUNTIME}/openvpn.auth"])
+            self.assertNotIn("--mssfix", spec.argv)
+
+            # Upstream SOCKS5 mode clamps MSS to 1280 for OpenVPN over vpd-ingress (MTU 1400).
+            spec_upstream = core.Config(
+                openvpn_config.openvpn_command(ovpn), "auto", 1089, upstream="socks5://127.0.0.1:2080",
+            ).resolve_launch()
+            self.assertIn("--mssfix", spec_upstream.argv)
+            idx = spec_upstream.argv.index("--mssfix")
+            self.assertEqual(spec_upstream.argv[idx + 1], "1280")
 
             # Ask-in-terminal mode does not pass saved --auth-user-pass
             ask_cmd = openvpn_config.openvpn_command(ovpn, ask_auth=True)
@@ -317,13 +326,22 @@ class CatalogAndMinimalDesktopTest(unittest.TestCase):
             bin_dir.mkdir()
             lantern = bin_dir / "lantern"
             lanternd = bin_dir / "lanternd"
-            for f in (lantern, lanternd):
+            openvpn_bin = bin_dir / "openvpn"
+            for f in (lantern, lanternd, openvpn_bin):
                 f.touch()
                 f.chmod(0o755)
             self.assertEqual(
                 desktop._lantern_daemon(["/usr/bin/env", "FOO=1", str(lantern)]),
                 str(lanternd.resolve()),
             )
+            # Standalone execution of desktop.py (without package context) must not fail on relative imports.
+            import runpy
+            standalone = runpy.run_path(desktop.__file__, run_name="not_main")
+            self.assertEqual(
+                standalone["_lantern_daemon"](["/usr/bin/env", "FOO=1", str(lantern)]),
+                str(lanternd.resolve()),
+            )
+
             work = root / "work"
             work.mkdir()
             with patch("vpngate.desktop.Path", side_effect=lambda *p: root / "missing-nm" if p == ("/etc/NetworkManager",) else Path(*p)):
@@ -336,9 +354,41 @@ class CatalogAndMinimalDesktopTest(unittest.TestCase):
                 "1",
             )
 
+            # Minimal OpenVPN staging also stages hooks and DCO wrapper without /etc/NetworkManager.
+            ovpn = root / "c.ovpn"
+            ovpn.write_text("client\nauth-user-pass\n", encoding="utf-8")
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root / "cfg")}, clear=False):
+                auth_file = openvpn_config.save_openvpn_auth(ovpn, "u", "p")
+                work2 = root / "work-ovpn"
+                work2.mkdir()
+                etc_ovpn = root / "etc-openvpn"
+                etc_ovpn.mkdir()
+                orig_path = Path
+                overrides = {
+                    ("/etc/NetworkManager",): root / "missing-nm",
+                    ("/etc/openvpn",): etc_ovpn,
+                    ("/usr/bin/openvpn",): openvpn_bin,
+                    ("/usr/sbin/openvpn",): root / "no-sbin-ovpn",
+                }
+                desktop._openvpn_has_dco.cache_clear()
+                with patch("vpngate.desktop.Path", side_effect=lambda *p: overrides.get(p) or orig_path(*p)), \
+                     patch("vpngate.desktop.shutil.which", side_effect=lambda name, **_: str(openvpn_bin) if name == "openvpn" else None), \
+                     patch("vpngate.desktop._openvpn_has_dco", return_value=True):
+                    args_ovpn = desktop.desktop_mounts(
+                        work2, "1.1.1.1", "vpngate0",
+                        executable=str(openvpn_bin),
+                        openvpn_auth=auth_file,
+                        minimal=True,
+                    )
+                desktop._openvpn_has_dco.cache_clear()
+                ro_binds = [(args_ovpn[i + 1], args_ovpn[i + 2]) for i in range(len(args_ovpn)) if args_ovpn[i] == "--ro-bind"]
+                self.assertIn((str(auth_file.resolve()), f"{desktop.RUNTIME}/openvpn.auth"), ro_binds)
+                self.assertIn((str(openvpn_bin.resolve()), f"{desktop.RUNTIME}/openvpn-real"), ro_binds)
+                self.assertIn((str(work2 / "desktop/openvpn-noop-up"), str(etc_ovpn.resolve() / "update-resolv-conf")), ro_binds)
+
 
 class UISmokeTest(unittest.TestCase):
-    def test_window_initializes_all_5_categories_when_display_available(self):
+    def test_window_initializes_all_5_categories_and_special_custom_commands(self):
         if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
             self.skipTest("No graphical display available in this test session.")
         import gi
@@ -350,18 +400,41 @@ class UISmokeTest(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}, clear=False):
             ovpn = Path(tmp) / "test.tcp.ovpn"
             ovpn.write_text("client\nproto tcp\nremote 109.204.35.233 443\nauth-user-pass\n", encoding="utf-8")
+            fake_exe = Path(tmp) / "mycustomvpn"
+            fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_exe.chmod(0o755)
             app = Adw.Application(application_id="io.github.vpndock.TestSmoke")
             app.register(None)
             win = ui.Window(app)
             try:
+                self.assertFalse(hasattr(win, "recent_strip"))
+                self.assertFalse(hasattr(win, "advanced_row"))
+                self.assertTrue(hasattr(win, "custom_cmd_btn"))
                 for cat in catalog.ALL_CATEGORIES:
                     win.set_category(cat)
                     self.assertEqual(win.category_stack.get_visible_child_name(), cat)
                 win._save_client(openvpn_config.openvpn_command(ovpn), str(ovpn.parent), name="OpenVPN · test.tcp.ovpn", category=catalog.CATEGORY_OPENVPN)
                 self.assertTrue(win.ovpn_info_box.get_visible())
                 self.assertTrue(win.ovpn_auth_box.get_visible())
+
+                # Saving a custom command into Special populates special_apps_saved_box and restores to Special.
+                self.assertTrue(win._apply_client(
+                    f"{fake_exe} --flag", tmp, name="My Custom", icon="utilities-terminal-symbolic",
+                    terminal=True, category=catalog.CATEGORY_SPECIAL, interface="tun0",
+                ))
+                self.assertTrue(win.special_apps_saved_box.get_visible())
+                self.assertEqual(win._interface, "tun0")
+                self.assertTrue(win._run_in_terminal)
             finally:
                 win.destroy()
+
+            # Re-open window -> restores directly into Special category.
+            win2 = ui.Window(app)
+            try:
+                self.assertEqual(win2.category_stack.get_visible_child_name(), catalog.CATEGORY_SPECIAL)
+                self.assertEqual(win2._interface, "tun0")
+            finally:
+                win2.destroy()
 
 
 if __name__ == "__main__":
