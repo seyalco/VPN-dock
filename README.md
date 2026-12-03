@@ -38,9 +38,9 @@ Grab the package for your system from the [**Releases page**](https://github.com
 
 | Distribution | File to download | Install & run |
 | :--- | :--- | :--- |
-| **Debian / Ubuntu / Linux Mint** | `vpndock_1.0.0-1_amd64.deb` | `sudo apt install ./vpndock_1.0.0-1_amd64.deb` *(adds to app menu)* |
-| **Fedora / RHEL / openSUSE** | `vpndock-1.0.0-1.x86_64.rpm` | `sudo dnf install ./vpndock-1.0.0-1.x86_64.rpm` *(adds to app menu)* |
-| **Any Linux x86-64 (Portable)** | `VPN-Dock-1.0.0-linux-x86_64` | `chmod +x VPN-Dock-1.0.0-linux-x86_64 && ./VPN-Dock-1.0.0-linux-x86_64` |
+| **Debian / Ubuntu / Linux Mint** | `vpndock_1.0.1-1_amd64.deb` | `sudo apt install ./vpndock_1.0.1-1_amd64.deb` *(adds to app menu)* |
+| **Fedora / RHEL / openSUSE** | `vpndock-1.0.1-1.x86_64.rpm` | `sudo dnf install ./vpndock-1.0.1-1.x86_64.rpm` *(adds to app menu)* |
+| **Any Linux x86-64 (Portable)** | `VPN-Dock-1.0.1-linux-x86_64` | `chmod +x VPN-Dock-1.0.1-linux-x86_64 && ./VPN-Dock-1.0.1-linux-x86_64` |
 
 ---
 
@@ -60,7 +60,7 @@ Grab the package for your system from the [**Releases page**](https://github.com
 
 - **Proton VPN (`protonvpn-app` & `.ovpn`)**: Fully supported via native `.rpm` / `.deb` or Proton `.ovpn` profiles with `/usr/bin/openvpn`. When chaining behind a TCP-only **Upstream SOCKS5** proxy, use **WireGuard TCP / Stealth** or **OpenVPN (TCP)** (e.g. `.tcp.ovpn`). UDP profiles (*WireGuard (UDP)* / *OpenVPN (UDP)*) also traverse Upstream SOCKS5 automatically when the upstream proxy supports **SOCKS5 UDP ASSOCIATE**; otherwise leave Upstream SOCKS5 empty for direct mode.
 - **CLI & Terminal Clients (`wireproxy`, `openvpn`, `konsole`, `kitty`)**: Paste `cd /dir && ./wireproxy --config "/path/profile.conf"` (even across multiple lines) into **Special → Add custom command…**. VPN Dock extracts `cd` into Working folder, mounts referenced config files read-only inside the sandbox, detects dual-stack loopback listeners, provides benign no-op `/etc/openvpn/update-resolv-conf` / `update-systemd-resolved` hooks, recognizes both `tun` and kernel `ovpn` DCO interfaces, and supports **Run in terminal window** as well as `Terminal=true` `.desktop` entries (or `--auth-user-pass /path/to/auth.txt` for unattended OpenVPN sign-in).
-- **Portable Proxy Apps (`v2rayN`, `Throne`, `Hiddify`)**: Supports both Wayland and X11/XWayland GUI clients inside the private namespace (staging a scoped `.Xauthority` for the isolated `vpndock` hostname). Portable app folders use an in-memory `--tmp-overlay` so `xray` / `sing-box` / `ThroneCore` run cleanly without modifying host files or databases.
+- **Portable Proxy Apps (`v2rayN`, `Throne`, `Hiddify`)**: Supports both Wayland and X11/XWayland GUI clients inside the private namespace (staging a scoped `.Xauthority` for the isolated `vpndock` hostname, enabling X11 MIT-SHM and unprivileged `/dev/dri/renderD*` GPU render nodes for lag-free rendering). Portable app folders use an in-memory `--tmp-overlay` so `xray` / `sing-box` / `ThroneCore` run cleanly without modifying host files or databases.
 - **Lantern & NordVPN**: Supported via native `.rpm` / `.deb` packages.
 - **Flatpak apps (such as Carburetor / Tor)**: Flatpak apps that expose a local `SOCKS5` or `HTTP CONNECT` proxy run cleanly inside VPN Dock's private network when **VPN interface** is `auto`. Flatpak apps cannot create `TUN`/`WireGuard` interfaces because Flatpak's sandbox strips `CAP_NET_ADMIN` — use a native package for TUN-based VPNs.
 - **Unsupported**: Snap packages, portal launchers (`flatpak-spawn`), container wrappers (`distrobox`), and browser extensions.
@@ -90,7 +90,7 @@ Grab the package for your system from the [**Releases page**](https://github.com
 <details>
 <summary><strong>Network Isolation & Kill Switch Architecture</strong></summary>
 
-- **Direct uplink**: Uses `pasta` user-space networking (`vpngate0`) in the private namespace.
+- **Direct uplink & zero-fork cross-namespace bridge**: Uses `pasta` user-space networking (`vpngate0`) in the private namespace, and bridges the single host loopback endpoint (`127.0.0.1`) into the private proxy engine via an `asyncio` `bridge_worker` passing the listening descriptor (no per-connection `socat` fork overhead or socket stalls).
 - **SOCKS5 upstream mode**: Host-side `sing-box` joins the private user namespace (`--userns` with `CAP_SYS_ADMIN` / `CAP_NET_ADMIN`) to create `vpd-ingress` inside the private network namespace after probing the upstream SOCKS5 proxy for `UDP ASSOCIATE` support — relaying TCP, DoH DNS, and UDP (when supported, otherwise automatically falling back to TCP + DNS).
 - **Native VPN vs. Flatpak local-proxy**: Native VPN clients run in private user/mount/PID namespaces with staged private NetworkManager, D-Bus, benign OpenVPN DNS hook stubs, and read-only mounts for referenced CLI config arguments. Standard `flatpak run` entries run nested inside the private network namespace with `--share=network` and `PR_SET_CHILD_SUBREAPER` so their local `SOCKS5` / `HTTP CONNECT` listeners are detected reliably while keeping the host network isolated.
 - **Fail-closed `nftables` kill switch (`vpndock_egress`)**: The outbound proxy runs under a delegated subordinate Linux UID (`PROXY_ID = 1`). Private `nftables` permits IPv4 TCP traffic *only* through the verified VPN interface or exact client-owned loopback proxy, plus replies to the local bridge. Any disconnect immediately drops traffic instead of falling back to the base host network.
@@ -104,7 +104,7 @@ Grab the package for your system from the [**Releases page**](https://github.com
 Linux requires unprivileged user namespaces and configured subordinate UID/GID ranges (`getsubids`). On Fedora / Ubuntu, system packages provide:
 
 - Python 3.10+, PyGObject, GTK 4, libadwaita, GdkPixbuf
-- `NetworkManager`, `dbus-daemon`, `bubblewrap`, `util-linux`, `iproute`/`iproute2`, `nftables`, `passt`/`pasta`, `socat`, `shadow-utils-subid`/`uidmap`, `/dev/net/tun`
+- `NetworkManager`, `dbus-daemon`, `bubblewrap`, `util-linux`, `iproute`/`iproute2`, `nftables`, `passt`/`pasta`, `shadow-utils-subid`/`uidmap`, `/dev/net/tun`
 - Optional: `gnome-keyring`, `dconf`
 
 For running directly from source (`./run-vpndock`), install `sing-box` 1.14+ via [upstream packages](https://sing-box.sagernet.org/installation/package-manager/) or [official releases](https://github.com/SagerNet/sing-box/releases) to `~/.local/bin/sing-box`. Engine search order:
@@ -123,7 +123,7 @@ VPNDOCK_SING_BOX=/path/to/sing-box /usr/bin/python3 tests/integration.py
 
 # Build single-file portable + .deb + .rpm
 ./packaging/make-portable.sh --engine /path/to/sing-box --engine-license /path/to/LICENSE \
-  --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 /tmp/VPN-Dock-1.0.0-linux-x86_64
+  --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 /tmp/VPN-Dock-1.0.1-linux-x86_64
 /usr/bin/python3 packaging/make-packages.py --engine /path/to/sing-box --engine-license /path/to/LICENSE \
   --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 --output-dir /tmp
 ```

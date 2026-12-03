@@ -512,6 +512,24 @@ def _needs_portable_overlay(directory: Path, executable: str | None) -> bool:
     return (directory / "ThroneCore").is_file() or (directory / "config/throne.db").is_file()
 
 
+def _dri_render_nodes():
+    """Return host unprivileged GPU render nodes (/dev/dri/renderD*) without exposing KMS cards."""
+    dri = Path("/dev/dri")
+    nodes = []
+    try:
+        if not dri.is_dir():
+            return []
+        for entry in sorted(dri.iterdir()):
+            if not entry.name.startswith("renderD") or entry.is_symlink():
+                continue
+            info = entry.lstat()
+            if stat.S_ISCHR(info.st_mode):
+                nodes.append(entry)
+    except OSError:
+        return []
+    return nodes
+
+
 def desktop_dependencies(*, require_display=False):
     """Resolve display sockets for GUI clients without forwarding their runtime."""
     runtime = os.environ.get("XDG_RUNTIME_DIR")
@@ -1049,11 +1067,19 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
     _write(data / "group", group_entries)
     _write(data / "nsswitch.conf", "passwd: files\ngroup: files\nshadow: files\nhosts: files dns\n")
 
-    args = [
-        "--clearenv", "--unshare-ipc", "--unshare-uts", "--hostname", "vpndock",
+    args = ["--clearenv"]
+    if dep.x11_socket is None:
+        args.append("--unshare-ipc")
+    args.extend((
+        "--unshare-uts", "--hostname", "vpndock",
         "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
         "--dev-bind", "/dev/net/tun", "/dev/net/tun",
-    ]
+    ))
+    if not minimal and (dep.wayland or dep.x11_socket):
+        if render_nodes := _dri_render_nodes():
+            args.extend(("--dir", "/dev/dri"))
+            for node in render_nodes:
+                args.extend(("--dev-bind", str(node), str(node)))
     if keyring:
         # Fedora's keyring daemon retains this capability when it drops the
         # other capabilities of the private user namespace at startup.
@@ -1169,6 +1195,7 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
         "XDG_DATA_HOME": f"{HOME}/data",
         "XDG_CACHE_HOME": f"{HOME}/cache",
         "XDG_STATE_HOME": f"{HOME}/state",
+        "DOTNET_BUNDLE_EXTRACT_BASE_DIR": f"{HOME}/cache/dotnet",
         "GTK_USE_PORTAL": "0",
         "NO_AT_BRIDGE": "1",
         "WEBKIT_DISABLE_DMABUF_RENDERER": "1",

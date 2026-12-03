@@ -51,7 +51,7 @@ def _pair_args(args, flag):
     index = 0
     while index < len(args):
         if args[index] == flag:
-            if flag in {"--bind", "--ro-bind", "--symlink", "--setenv"} and index + 2 < len(args):
+            if flag in {"--bind", "--ro-bind", "--dev-bind", "--symlink", "--setenv"} and index + 2 < len(args):
                 values.append((args[index + 1], args[index + 2]))
                 index += 3
                 continue
@@ -364,6 +364,7 @@ class DesktopSupportTest(unittest.TestCase):
                 self.assertIn((f"{HOME}/data", f"{HOME}/.local/share"), symlinks)
                 envs = dict(_pair_args(args, "--setenv"))
                 self.assertEqual(envs["WEBKIT_DISABLE_DMABUF_RENDERER"], "1")
+                self.assertEqual(envs["DOTNET_BUNDLE_EXTRACT_BASE_DIR"], f"{HOME}/cache/dotnet")
                 ro_binds = _pair_args(args, "--ro-bind")
                 self.assertIn((str(work1 / "desktop/gtk-settings.ini"), f"{HOME}/config/gtk-3.0/settings.ini"), ro_binds)
 
@@ -488,7 +489,7 @@ class DesktopSupportTest(unittest.TestCase):
                 core.Config(command="/bin/true", interface=iface, port=1089).argv()
 
     def test_version_and_help_sections_cover_clients_and_protocols(self):
-        self.assertEqual(__version__, "1.0.0")
+        self.assertEqual(__version__, "1.0.1")
         self.assertGreaterEqual(len(ui.HELP_SECTIONS), 5)
         rendered = "\n".join(
             f"{title}\n" + "\n".join(f"{lead}: {detail}" for lead, detail in items)
@@ -600,9 +601,23 @@ class DesktopSupportTest(unittest.TestCase):
         big_xauth.write_bytes(b"\x00" * (desktop._MAX_XAUTH_BYTES + 1))
         self.assertIsNone(_stage_xauthority(big_xauth, "7", self.root / "staged_big"))
 
+        # Verify _dri_render_nodes returns only regular char renderD* nodes (no card* or symlinks).
+        fake_dri = self.root / "fake-dri"
+        fake_dri.mkdir()
+        render128 = fake_dri / "renderD128"
+        card1 = fake_dri / "card1"
+        render_link = fake_dri / "renderD129"
+        render128.touch()
+        card1.touch()
+        render_link.symlink_to(render128)
+        with patch("vpngate.desktop.stat.S_ISCHR", return_value=True), \
+             self._desktop_path_patch({("/dev/dri",): fake_dri}):
+            self.assertEqual(desktop._dri_render_nodes(), [render128])
+
         with patch("vpngate.desktop._system_tools", return_value=fake_tools), \
+             patch("vpngate.desktop._dri_render_nodes", return_value=[render128]), \
              self._desktop_path_patch({("/tmp/.X11-unix",): x11_dir}):
-            # 1. Both Wayland and X11 active -> exposes Wayland + X11 with wayland;xcb for Qt.
+            # 1. Both Wayland and X11 active -> exposes Wayland + X11 (MIT-SHM without --unshare-ipc) + renderD*.
             with patch.dict(os.environ, {
                 "XDG_RUNTIME_DIR": str(rt_dir),
                 "WAYLAND_DISPLAY": "wayland-5",
@@ -619,7 +634,10 @@ class DesktopSupportTest(unittest.TestCase):
                 work1.mkdir()
                 args1 = desktop_mounts(work1, "1.1.1.1", "vpngate0", require_display=True)
                 ro_binds1 = _pair_args(args1, "--ro-bind")
+                dev_binds1 = _pair_args(args1, "--dev-bind")
                 envs1 = dict(_pair_args(args1, "--setenv"))
+                self.assertNotIn("--unshare-ipc", args1)
+                self.assertIn((str(render128), str(render128)), dev_binds1)
                 self.assertIn((str(wayland_sock.resolve()), f"{desktop.RUNTIME}/wayland"), ro_binds1)
                 self.assertIn((str(x11_sock), "/tmp/.X11-unix/X7"), ro_binds1)
                 self.assertIn((str(work1 / "desktop/Xauthority"), f"{desktop.RUNTIME}/Xauthority"), ro_binds1)
@@ -627,7 +645,7 @@ class DesktopSupportTest(unittest.TestCase):
                 self.assertEqual(envs1["XAUTHORITY"], f"{desktop.RUNTIME}/Xauthority")
                 self.assertEqual(envs1["QT_QPA_PLATFORM"], "wayland;xcb")
 
-            # 2. Pure X11 without Wayland -> X11 environment variables are set and require_display succeeds.
+            # 2. Pure X11 without Wayland -> X11 environment variables are set, no --unshare-ipc, renderD* bound.
             with patch.dict(os.environ, {
                 "XDG_RUNTIME_DIR": str(rt_dir),
                 "WAYLAND_DISPLAY": "",
@@ -642,6 +660,9 @@ class DesktopSupportTest(unittest.TestCase):
                 work2.mkdir()
                 args2 = desktop_mounts(work2, "1.1.1.1", "vpngate0", require_display=True)
                 envs2 = dict(_pair_args(args2, "--setenv"))
+                dev_binds2 = _pair_args(args2, "--dev-bind")
+                self.assertNotIn("--unshare-ipc", args2)
+                self.assertIn((str(render128), str(render128)), dev_binds2)
                 self.assertNotIn("WAYLAND_DISPLAY", envs2)
                 self.assertEqual(envs2["XDG_SESSION_TYPE"], "x11")
                 self.assertEqual(envs2["GDK_BACKEND"], "x11")
@@ -649,7 +670,20 @@ class DesktopSupportTest(unittest.TestCase):
                 self.assertEqual(envs2["DISPLAY"], ":7")
                 self.assertEqual(envs2["XAUTHORITY"], f"{desktop.RUNTIME}/Xauthority")
 
-            # 3. Neither Wayland nor X11 -> require_display fails closed.
+            # 3. Pure Wayland (no X11) keeps --unshare-ipc while exposing renderD*.
+            with patch.dict(os.environ, {
+                "XDG_RUNTIME_DIR": str(rt_dir),
+                "WAYLAND_DISPLAY": "wayland-5",
+                "DISPLAY": "",
+                "XAUTHORITY": "",
+            }, clear=False):
+                work3 = self.work / "wlonly"
+                work3.mkdir()
+                args3 = desktop_mounts(work3, "1.1.1.1", "vpngate0", require_display=True)
+                self.assertIn("--unshare-ipc", args3)
+                self.assertIn((str(render128), str(render128)), _pair_args(args3, "--dev-bind"))
+
+            # 4. Minimal mode keeps --unshare-ipc and never exposes /dev/dri, and no display fails closed.
             with patch.dict(os.environ, {
                 "XDG_RUNTIME_DIR": str(rt_dir),
                 "WAYLAND_DISPLAY": "",
@@ -659,6 +693,12 @@ class DesktopSupportTest(unittest.TestCase):
                 self.assertEqual(_x11_display_socket(), (None, None, None))
                 with self.assertRaisesRegex(DesktopError, "Wayland or X11"):
                     desktop_dependencies(require_display=True)
+                work4 = self.work / "minimal"
+                work4.mkdir()
+                args4 = desktop_mounts(work4, "1.1.1.1", "vpngate0", minimal=True)
+                self.assertIn("--unshare-ipc", args4)
+                self.assertNotIn("/dev/dri", args4)
+                self.assertNotIn((str(render128), str(render128)), _pair_args(args4, "--dev-bind"))
 
 
 if __name__ == "__main__":

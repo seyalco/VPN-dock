@@ -13,7 +13,6 @@ import shlex
 import shutil
 import signal
 import socket
-import socketserver
 import stat
 import subprocess
 import sys
@@ -23,7 +22,7 @@ import time
 
 from .desktop import NM_BRIDGE, NM_INTERNAL_INTERFACES, NM_VETH_PEER, NM_VETH_PORT, RUNTIME, SYSTEM_PATH
 from .ingress import RELAY_PORT, UPLINK_INTERFACE as CHAIN_UPLINK, Upstream, start_chained
-from .local_proxy import LocalProxy
+from .local_proxy import LocalProxy, _loopback_ipv4_host
 from .openvpn_config import (
     extract_openvpn_command,
     has_saved_openvpn_auth,
@@ -401,15 +400,6 @@ class Config:
         return self.resolve_launch().argv
 
 
-def remove_owned_socket(path, device, inode):
-    try:
-        current = path.lstat()
-        if stat.S_ISSOCK(current.st_mode) and (current.st_dev, current.st_ino) == (device, inode):
-            path.unlink()
-    except FileNotFoundError:
-        pass
-
-
 def find_sing_box():
     instructions = (
         "Install sing-box 1.14 or newer using your distribution’s package manager, or download the Linux "
@@ -443,7 +433,7 @@ def dependencies():
         raise GatewayError("Run VPN Dock on Linux as your desktop user.")
     engine = find_sing_box()
     found = {name: shutil.which(name) for name in (
-        "bwrap", "pasta", "nsenter", "unshare", "getsubids", "setpriv", "ip", "ss", "socat", "nft",
+        "bwrap", "pasta", "nsenter", "unshare", "getsubids", "setpriv", "ip", "ss", "nft",
     )}
     missing = [name for name, executable in found.items() if not executable]
     if missing:
@@ -524,71 +514,6 @@ def receive_exact(conn, length):
     return bytes(data)
 
 
-class BridgeHandler(socketserver.BaseRequestHandler):
-    def _tcp_only(self, upstream):
-        # HTTP is passed through. SOCKS5 must report UDP as unsupported rather
-        # than provide a loopback UDP address that cannot cross the TCP bridge.
-        if self.request.recv(1, socket.MSG_PEEK) != b"\x05":
-            return True
-        greeting = receive_exact(self.request, 2)
-        upstream.sendall(greeting + receive_exact(self.request, greeting[1]))
-        selected = receive_exact(upstream, 2)
-        self.request.sendall(selected)
-        if selected != b"\x05\x00":
-            return False
-        request = receive_exact(self.request, 4)
-        if request[:3] != b"\x05\x01\x00":
-            self.request.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
-            return False
-        upstream.sendall(request)
-        return True
-
-    def handle(self):
-        gate = self.server.gateway
-        if not gate.ready.is_set() or not self.server.slots.acquire(blocking=False):
-            return
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream:
-                upstream.settimeout(4)
-                upstream.connect(str(gate.upstream))
-                self.request.settimeout(4)
-                if not self._tcp_only(upstream):
-                    return
-                upstream.settimeout(30)
-                self.request.settimeout(30)
-                sockets = {self.request: upstream, upstream: self.request}
-                active = set(sockets)
-                while active and gate.ready.is_set():
-                    readable, _, _ = select.select(list(active), [], [], 0.25)
-                    for source in readable:
-                        data = source.recv(65536)
-                        if data:
-                            sockets[source].sendall(data)
-                        else:
-                            active.remove(source)
-                            sockets[source].shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-        finally:
-            self.server.slots.release()
-
-
-class Bridge(socketserver.ThreadingTCPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-    request_queue_size = 32
-
-    def __init__(self, gateway, port):
-        self.gateway = gateway
-        self.slots = threading.BoundedSemaphore(64)
-        super().__init__(("127.0.0.1", port), BridgeHandler, bind_and_activate=False)
-        try:
-            self.server_bind()
-        except OSError:
-            self.server_close()
-            raise
-
-
 def stop_group(process):
     if process.poll() is not None:
         return
@@ -613,25 +538,41 @@ class Gateway:
         self.files = ExitStack()
         self.processes = []
         self.readers = {}
-        self.serving = False
+        self._listen_sock = None
         self.vpn_interface = None
         self._holder = None
         self._launch = None
         self.upstream_udp_supported = None
         self.proxy = None
         self.relay = None
-        self.relay_inode = None
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
         self._stop_proxy()
-        if self.serving:
-            self.bridge.shutdown()
         for process in reversed(self.processes.copy()):
             self._stop_process(process)
         self.files.close()
+
+    def _reserve_port(self):
+        if self._listen_sock is not None:
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", self.config.port))
+        except OSError as error:
+            sock.close()
+            raise GatewayError(f"Cannot reserve 127.0.0.1:{self.config.port}: {error.strerror}.") from error
+        self._listen_sock = sock
+
+    def _release_port(self):
+        if self._listen_sock is not None:
+            try:
+                self._listen_sock.close()
+            finally:
+                self._listen_sock = None
 
     def _spawn(self, source, args, *, fds=(), stdin=subprocess.DEVNULL):
         env = {key: value for key, value in os.environ.items()
@@ -703,12 +644,7 @@ class Gateway:
         self.directory = Path(self.files.enter_context(tempfile.TemporaryDirectory(prefix="vpndock-", dir="/tmp")))
         self.desktop_work = self.directory / "application"
         self.desktop_work.mkdir(mode=0o700)
-        try:
-            self.bridge = Bridge(self, self.config.port)
-        except OSError as error:
-            raise GatewayError(f"Cannot reserve 127.0.0.1:{self.config.port}: {error.strerror}.") from error
-        self.files.callback(self.bridge.server_close)
-        self.upstream = self.directory / "proxy.sock"
+        self._reserve_port()
         self._start_client(launch, stop)
         self._install_kill_switch()
         if upstream:
@@ -1170,10 +1106,29 @@ table inet vpndock_egress {{
                 )
         self._network(self.tools["nft"], "-f", "-", input_text=rules)
 
+    def _local_proxy_alive(self, identity):
+        try:
+            result = subprocess.run(
+                self._enter(self.tools["ss"], "-H", "-lnte", "sport", "=", f":{identity.port}"),
+                pass_fds=self.namespace_fds, capture_output=True, text=True, timeout=2, check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        for line in result.stdout.splitlines():
+            fields = line.split(maxsplit=5)
+            if len(fields) != 6:
+                continue
+            raw_host, _, port_text = fields[3].rpartition(":")
+            inode = re.search(r"\bino:(\d+)", fields[5])
+            endpoint = _loopback_ipv4_host(raw_host, port_text, fields[5])
+            if endpoint == (identity.host, identity.port) and inode and int(inode[1]) == identity.inode:
+                return True
+        return False
+
     def _egress_active(self, identity):
         if isinstance(identity, LocalProxy):
             self._require_alive()
-            return (identity.host, identity.port, identity.inode) in self._local_proxies()
+            return self._local_proxy_alive(identity)
         return self._vpn_identity() == identity
 
     def _proxy_user(self, *args):
@@ -1201,35 +1156,59 @@ table inet vpndock_egress {{
                 *self._drop_proxy_privileges(), f"/proc/self/fd/{descriptors[0]}",
                 "run", "-c", f"/proc/self/fd/{descriptors[1]}",
             ), fds=(*self.namespace_fds, *descriptors))
-        self.relay = self._spawn("Relay", self._enter(self.tools["socat"],
-            f"UNIX-LISTEN:{self.upstream},fork,mode=0600", f"TCP4:127.0.0.1:{MIXED_PORT}"),
-            fds=self.namespace_fds)
 
-        def check():
-            if self.proxy.poll() is not None or self.relay.poll() is not None:
-                raise GatewayError("The local proxy or relay could not start.")
+        self._reserve_port()
+        ready_r, ready_w = os.pipe()
+        os.set_blocking(ready_r, False)
+        ready_buf = bytearray()
+        signaled = False
+        try:
             try:
-                if self.relay_inode is None:
-                    info = self.upstream.lstat()
-                    if stat.S_ISSOCK(info.st_mode):
-                        self.relay_inode = (info.st_dev, info.st_ino)
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                    conn.settimeout(0.4)
-                    conn.connect(str(self.upstream))
-                    conn.sendall(b"\x05\x01\x00")
-                    return conn.recv(2) == b"\x05\x00"
-            except OSError:
-                return False
+                listen_fd = self._listen_sock.fileno()
+                self.relay = self._spawn(
+                    "Relay",
+                    self._enter(
+                        sys.executable, str(ROOT / "bridge_worker.py"),
+                        str(listen_fd), str(ready_w), "127.0.0.1", str(MIXED_PORT),
+                    ),
+                    fds=(*self.namespace_fds, listen_fd, ready_w),
+                )
+            finally:
+                os.close(ready_w)
+            self._release_port()
 
-        self._wait(check, stop, 10, "The local proxy did not become ready.")
+            def check():
+                nonlocal signaled
+                if self.proxy.poll() is not None or self.relay.poll() is not None:
+                    raise GatewayError("The local proxy or relay could not start.")
+                if not signaled:
+                    while True:
+                        try:
+                            chunk = os.read(ready_r, 64)
+                        except BlockingIOError:
+                            break
+                        if not chunk:
+                            break
+                        ready_buf.extend(chunk)
+                    if b"READY\n" not in ready_buf:
+                        return False
+                    signaled = True
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+                        conn.settimeout(0.4)
+                        conn.connect(("127.0.0.1", self.config.port))
+                        conn.sendall(b"\x05\x01\x00")
+                        return receive_exact(conn, 2) == b"\x05\x00"
+                except (OSError, EOFError):
+                    return False
+
+            self._wait(check, stop, 10, "The local proxy did not become ready.")
+        finally:
+            os.close(ready_r)
+
         if not self._egress_active(identity):
             return False
         self.vpn_interface = identity
-        if not self.serving:
-            self.bridge.server_activate()
-            thread = threading.Thread(target=self.bridge.serve_forever, kwargs={"poll_interval": 0.15}, daemon=True)
-            thread.start()
-            self.serving = True
         address = f"127.0.0.1:{self.config.port}"
         self.ready.set()
         source = (f"client {identity.scheme.upper()} proxy at {identity.host}:{identity.port}"
@@ -1243,14 +1222,18 @@ table inet vpndock_egress {{
             if process is not None:
                 self._stop_process(process)
         self.proxy = self.relay = self.vpn_interface = None
-        if self.relay_inode is not None:
-            remove_owned_socket(self.upstream, *self.relay_inode)
-            self.relay_inode = None
+        self._release_port()
 
     def follow(self, stop):
+        next_check = 0.0
         while not stop.wait(0.25):
             if self.proxy.poll() is not None or self.relay.poll() is not None:
                 raise GatewayError("The proxy or relay stopped.")
+            self._require_alive()
+            now = time.monotonic()
+            if now < next_check:
+                continue
+            next_check = now + 1.5
             identity = self.vpn_interface
             if (not self._egress_active(identity)
                     or (isinstance(identity, LocalProxy) and self._vpn_identity() is not None)):
@@ -1258,3 +1241,4 @@ table inet vpndock_egress {{
                 self._stop_proxy()
                 self.output("VPN Dock", "The selected VPN path changed. Waiting for an active tunnel or client proxy.")
                 self._wait_for_vpn(stop)
+                next_check = 0.0

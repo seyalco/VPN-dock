@@ -1,17 +1,24 @@
 """Tests for built-in WireGuard .conf, 1-click OpenVPN auth, 5-category catalog, and UI."""
 
+import asyncio
 from contextlib import ExitStack
+import errno
 import json
 import os
 from pathlib import Path
+import select
 import shutil
+import socket
 import stat
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
-from vpngate import catalog, core, desktop, local_proxy, openvpn_config, settings, ui, wireguard
+from vpngate import bridge_worker, catalog, core, desktop, local_proxy, openvpn_config, settings, ui, wireguard
 
 _VALID_KEY_A = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 _VALID_KEY_B = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
@@ -474,6 +481,231 @@ class CatalogAndMinimalDesktopTest(unittest.TestCase):
         p_adv = local_proxy.LocalProxy("http", "127.0.0.1", 8118, 13, advertised=True)
         self.assertEqual(core.Gateway._choose_local_proxy([p10909, p10908, p1080]), p10908)
         self.assertEqual(core.Gateway._choose_local_proxy([p10908, p_adv]), p_adv)
+
+    def test_local_proxy_alive_and_bridge_worker(self):
+        # 1. Gateway._local_proxy_alive parses `ss -H -lnte sport = :PORT` cleanly.
+        gate = core.Gateway.__new__(core.Gateway)
+        gate.tools = {"ss": "/usr/sbin/ss"}
+        gate.namespace_fds = (0, 0)
+        gate._enter = lambda *args: list(args)
+
+        p10908 = local_proxy.LocalProxy("socks", "127.0.0.1", 10908, 12345)
+        p9080 = local_proxy.LocalProxy("socks", "127.0.0.1", 9080, 999)
+        sample_out = (
+            "LISTEN 0 4096 127.0.0.1:10908 0.0.0.0:* uid:1000 ino:12345 sk:1 <->\n"
+            "LISTEN 0 128 *:9080 0.0.0.0:* uid:1000 ino:999 sk:2 <->\n"
+        )
+        with patch("vpngate.core.subprocess.run", return_value=subprocess.CompletedProcess(["ss"], 0, sample_out, "")):
+            self.assertTrue(gate._local_proxy_alive(p10908))
+            self.assertTrue(gate._local_proxy_alive(p9080))
+            self.assertFalse(gate._local_proxy_alive(local_proxy.LocalProxy("socks", "127.0.0.1", 10908, 77777)))
+            self.assertFalse(gate._local_proxy_alive(local_proxy.LocalProxy("socks", "127.0.0.1", 10909, 12345)))
+        with patch("vpngate.core.subprocess.run", side_effect=subprocess.SubprocessError("fail")):
+            self.assertFalse(gate._local_proxy_alive(p10908))
+
+        # 2. End-to-end bridge_worker.py test (inside private user/net ns when available).
+        unshare_bin = shutil.which("unshare")
+        can_unshare = False
+        if unshare_bin:
+            probe = subprocess.run(
+                [unshare_bin, "--map-root-user", "--net", "--", "/bin/true"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            can_unshare = probe.returncode == 0
+
+        target_script = r"""
+import asyncio, socket, sys
+
+async def handle(r, w):
+    s = w.get_extra_info("socket")
+    if s is not None:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    try:
+        first = await r.read(1)
+        if not first:
+            return
+        if first == b"\x05":
+            hdr = await r.readexactly(1)
+            n = hdr[0]
+            if n:
+                await r.readexactly(n)
+            w.write(b"\x05\x00")
+            await w.drain()
+            req = await r.readexactly(10)
+            assert req[:3] == b"\x05\x01\x00"
+            w.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            await w.drain()
+        else:
+            w.write(first)
+        while chunk := await r.read(131072):
+            w.write(chunk)
+            await w.drain()
+        if w.can_write_eof():
+            w.write_eof()
+    except (OSError, asyncio.IncompleteReadError):
+        pass
+    finally:
+        w.close()
+
+async def main():
+    srv = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    print(port, flush=True)
+    async with srv:
+        await asyncio.Future()
+
+asyncio.run(main())
+"""
+        listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listen_sock.bind(("127.0.0.1", 0))
+        host_port = listen_sock.getsockname()[1]
+        ready_r, ready_w = os.pipe()
+        proc = None
+        target_proc = None
+        try:
+            if can_unshare:
+                net_combo = f"""
+import os, signal, subprocess, sys
+t = subprocess.Popen([sys.executable, "-c", {target_script!r}], stdout=subprocess.PIPE, text=True)
+tport = int(t.stdout.readline().strip())
+b = subprocess.Popen(
+    [sys.executable, {bridge_worker.__file__!r}, {str(listen_sock.fileno())!r}, {str(ready_w)!r}, "127.0.0.1", str(tport)],
+    pass_fds=({listen_sock.fileno()}, {ready_w}),
+)
+os.close({listen_sock.fileno()})
+os.close({ready_w})
+def stop(*_):
+    b.terminate()
+    t.terminate()
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+rc = b.wait()
+t.terminate()
+t.wait()
+raise SystemExit(rc)
+"""
+                proc = subprocess.Popen(
+                    [unshare_bin, "--map-root-user", "--net", "--", "/bin/sh", "-c",
+                     f"ip link set lo up && exec {sys.executable} -c \"$1\"", "sh", net_combo],
+                    pass_fds=(listen_sock.fileno(), ready_w),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+            else:
+                target_proc = subprocess.Popen(
+                    [sys.executable, "-c", target_script],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                tport = int(target_proc.stdout.readline().strip())
+                proc = subprocess.Popen(
+                    [sys.executable, bridge_worker.__file__,
+                     str(listen_sock.fileno()), str(ready_w), "127.0.0.1", str(tport)],
+                    pass_fds=(listen_sock.fileno(), ready_w),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+            listen_sock.close()
+            os.close(ready_w)
+            ready_w = -1
+
+            readable, _, _ = select.select([ready_r], [], [], 8.0)
+            self.assertEqual(readable, [ready_r], "bridge_worker did not signal READY")
+            self.assertEqual(os.read(ready_r, 64), b"READY\n")
+            os.close(ready_r)
+            ready_r = -1
+
+            # SOCKS5 UDP ASSOCIATE rejected with 0x07.
+            with socket.create_connection(("127.0.0.1", host_port), 3) as conn:
+                conn.sendall(b"\x05\x01\x00")
+                self.assertEqual(core.receive_exact(conn, 2), b"\x05\x00")
+                conn.sendall(bytes.fromhex("05030001000000000000"))
+                self.assertEqual(core.receive_exact(conn, 10)[:2], b"\x05\x07")
+
+            # HTTP passthrough.
+            http_req = b"GET /ping HTTP/1.1\r\nHost: example.invalid\r\n\r\n"
+            with socket.create_connection(("127.0.0.1", host_port), 3) as conn:
+                conn.sendall(http_req)
+                conn.shutdown(socket.SHUT_WR)
+                echoed = bytearray()
+                while chunk := conn.recv(4096):
+                    echoed.extend(chunk)
+                self.assertEqual(bytes(echoed), http_req)
+
+            # 80 concurrent SOCKS5 CONNECT connections with zero drops.
+            async def run_concurrent(count):
+                async def one(idx):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", host_port)
+                    writer.write(b"\x05\x01\x00")
+                    await writer.drain()
+                    self.assertEqual(await reader.readexactly(2), b"\x05\x00")
+                    writer.write(b"\x05\x01\x00\x01\x7f\x00\x00\x01\x4e\x20")
+                    await writer.drain()
+                    self.assertEqual((await reader.readexactly(10))[:2], b"\x05\x00")
+                    payload = f"msg-{idx:04d}-".encode() * 64
+                    writer.write(payload)
+                    await writer.drain()
+                    self.assertEqual(await reader.readexactly(len(payload)), payload)
+                    writer.close()
+
+                await asyncio.gather(*(one(i) for i in range(count)))
+
+            asyncio.run(run_concurrent(80))
+
+            # Full-duplex 8 MB echo transfer (zero deadlock).
+            total = 8 * 1024 * 1024
+            chunk = b"Q" * 65536
+            with socket.create_connection(("127.0.0.1", host_port), 10) as conn:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                conn.sendall(b"\x05\x01\x00")
+                self.assertEqual(core.receive_exact(conn, 2), b"\x05\x00")
+                conn.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01\x4e\x20")
+                self.assertEqual(core.receive_exact(conn, 10)[:2], b"\x05\x00")
+                send_err = []
+
+                def push():
+                    try:
+                        sent = 0
+                        while sent < total:
+                            n = min(len(chunk), total - sent)
+                            conn.sendall(chunk[:n])
+                            sent += n
+                        conn.shutdown(socket.SHUT_WR)
+                    except OSError as err:
+                        send_err.append(err)
+
+                writer_thread = threading.Thread(target=push, daemon=True)
+                writer_thread.start()
+                received = 0
+                while buf := conn.recv(65536):
+                    received += len(buf)
+                writer_thread.join(10)
+                self.assertFalse(send_err, send_err)
+                self.assertEqual(received, total)
+
+            # Fast SIGTERM shutdown and immediate ECONNREFUSED.
+            t0 = time.monotonic()
+            proc.terminate()
+            rc = proc.wait(timeout=2.0)
+            self.assertEqual(rc, 0)
+            self.assertLess(time.monotonic() - t0, 2.0)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+                probe_sock.settimeout(1.0)
+                self.assertEqual(probe_sock.connect_ex(("127.0.0.1", host_port)), errno.ECONNREFUSED)
+        finally:
+            for fd in (ready_r, ready_w):
+                if fd >= 0:
+                    os.close(fd)
+            try:
+                listen_sock.close()
+            except OSError:
+                pass
+            for p in (proc, target_proc):
+                if p is not None:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+                    for stream in (p.stdout, p.stderr):
+                        if stream is not None:
+                            stream.close()
 
 
 class UISmokeTest(unittest.TestCase):
