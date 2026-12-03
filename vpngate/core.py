@@ -1010,9 +1010,11 @@ class Gateway:
 
     @staticmethod
     def _choose_local_proxy(candidates):
+        if not candidates:
+            return None
         preferred = [candidate for candidate in candidates if candidate.advertised] or candidates
         choices = [candidate for candidate in preferred if candidate.scheme == "socks"] or preferred
-        return choices[0] if len(choices) == 1 else None
+        return min(choices, key=lambda candidate: (candidate.port, candidate.host))
 
     def _network(self, *args, input_text=None):
         try:

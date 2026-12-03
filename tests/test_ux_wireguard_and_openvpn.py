@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from vpngate import catalog, core, desktop, openvpn_config, settings, wireguard
+from vpngate import catalog, core, desktop, local_proxy, openvpn_config, settings, ui, wireguard
 
 _VALID_KEY_A = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 _VALID_KEY_B = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
@@ -385,6 +385,95 @@ class CatalogAndMinimalDesktopTest(unittest.TestCase):
                 self.assertIn((str(auth_file.resolve()), f"{desktop.RUNTIME}/openvpn.auth"), ro_binds)
                 self.assertIn((str(openvpn_bin.resolve()), f"{desktop.RUNTIME}/openvpn-real"), ro_binds)
                 self.assertIn((str(work2 / "desktop/openvpn-noop-up"), str(etc_ovpn.resolve() / "update-resolv-conf")), ro_binds)
+
+    def test_portable_overlay_mounts_and_local_proxy_selection(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            cfg_home = root / "config"
+            data_home = root / "data"
+            fake_nm = root / "etc-NetworkManager"
+            for directory in (home, cfg_home, data_home, fake_nm):
+                directory.mkdir(parents=True)
+
+            v2_dir = home / "ExApps/v2rayN-linux-64"
+            v2_dir.mkdir(parents=True)
+            v2_exe = v2_dir / "v2rayN"
+            v2_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            v2_exe.chmod(0o755)
+            v2_icon = v2_dir / "v2rayN.png"
+            v2_icon.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            th_dir = home / "ExApps/Throne"
+            th_dir.mkdir(parents=True)
+            th_exe = th_dir / "Throne"
+            th_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            th_exe.chmod(0o755)
+            (th_dir / "ThroneCore").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+            wp_dir = home / "ExApps/WireProxy"
+            wp_dir.mkdir(parents=True)
+            wp_exe = wp_dir / "wireproxy"
+            wp_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            wp_exe.chmod(0o755)
+            (wp_dir / "wg.conf").write_text("[Interface]\n", encoding="utf-8")
+
+            fake_tools = {name: "/usr/bin/true" for name in desktop.DESKTOP_TOOLS}
+            work_idx = 0
+
+            def build_mounts(folder, exe, *, overlay_supported):
+                nonlocal work_idx
+                work_idx += 1
+                work = root / f"work-{work_idx}"
+                work.mkdir()
+                with patch.dict(os.environ, {
+                    "HOME": str(home),
+                    "XDG_CONFIG_HOME": str(cfg_home),
+                    "XDG_DATA_HOME": str(data_home),
+                }, clear=False), \
+                     patch("vpngate.desktop._system_tools", return_value=fake_tools), \
+                     patch("vpngate.desktop._bwrap_supports_tmp_overlay", return_value=overlay_supported), \
+                     patch("vpngate.desktop.Path", side_effect=lambda *p: fake_nm if p == ("/etc/NetworkManager",) else Path(*p)):
+                    return desktop.desktop_mounts(
+                        work, "1.1.1.1", "vpngate0",
+                        working_directory=folder, executable=str(exe), command_args=[str(exe)],
+                    )
+
+            for folder_arg, app_dir, app_exe in (
+                (str(v2_dir), v2_dir, v2_exe),
+                (None, v2_dir, v2_exe),
+                (str(th_dir), th_dir, th_exe),
+            ):
+                args = build_mounts(folder_arg, app_exe, overlay_supported=True)
+                self.assertEqual(args[args.index("--overlay-src") + 1], str(app_dir.resolve()))
+                self.assertEqual(args[args.index("--tmp-overlay") + 1], str(app_dir.resolve()))
+                ro_binds = [(args[i + 1], args[i + 2]) for i in range(len(args)) if args[i] == "--ro-bind"]
+                self.assertNotIn((str(app_dir.resolve()), str(app_dir.resolve())), ro_binds)
+
+            # Fallback when bwrap --tmp-overlay is unavailable, and normal --ro-bind for WireProxy.
+            args_no_ovl = build_mounts(str(v2_dir), v2_exe, overlay_supported=False)
+            self.assertNotIn("--tmp-overlay", args_no_ovl)
+            self.assertIn((str(v2_dir.resolve()), str(v2_dir.resolve())),
+                          [(args_no_ovl[i + 1], args_no_ovl[i + 2]) for i in range(len(args_no_ovl)) if args_no_ovl[i] == "--ro-bind"])
+
+            args_wp = build_mounts(str(wp_dir), wp_exe, overlay_supported=True)
+            self.assertNotIn("--tmp-overlay", args_wp)
+            self.assertIn((str(wp_dir.resolve()), str(wp_dir.resolve())),
+                          [(args_wp[i + 1], args_wp[i + 2]) for i in range(len(args_wp)) if args_wp[i] == "--ro-bind"])
+
+            # Sibling icon lookup for portable executables without ignoring symlink protection.
+            self.assertEqual(ui._sibling_app_icon(str(v2_exe)), str(v2_icon))
+            (th_dir / "Throne.png").symlink_to(v2_icon)
+            self.assertEqual(ui._sibling_app_icon(str(th_exe)), "")
+
+        # Deterministic multi-port local proxy selection.
+        self.assertIsNone(core.Gateway._choose_local_proxy([]))
+        p10909 = local_proxy.LocalProxy("socks", "127.0.0.1", 10909, 10, advertised=False)
+        p10908 = local_proxy.LocalProxy("socks", "127.0.0.1", 10908, 11, advertised=False)
+        p1080 = local_proxy.LocalProxy("http", "127.0.0.1", 1080, 12, advertised=False)
+        p_adv = local_proxy.LocalProxy("http", "127.0.0.1", 8118, 13, advertised=True)
+        self.assertEqual(core.Gateway._choose_local_proxy([p10909, p10908, p1080]), p10908)
+        self.assertEqual(core.Gateway._choose_local_proxy([p10908, p_adv]), p_adv)
 
 
 class UISmokeTest(unittest.TestCase):

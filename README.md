@@ -38,9 +38,9 @@ Grab the package for your system from the [**Releases page**](https://github.com
 
 | Distribution | File to download | Install & run |
 | :--- | :--- | :--- |
-| **Debian / Ubuntu / Linux Mint** | `vpndock_0.10.1-1_amd64.deb` | `sudo apt install ./vpndock_0.10.1-1_amd64.deb` *(adds to app menu)* |
-| **Fedora / RHEL / openSUSE** | `vpndock-0.10.1-1.x86_64.rpm` | `sudo dnf install ./vpndock-0.10.1-1.x86_64.rpm` *(adds to app menu)* |
-| **Any Linux x86-64 (Portable)** | `VPN-Dock-0.10.1-linux-x86_64` | `chmod +x VPN-Dock-0.10.1-linux-x86_64 && ./VPN-Dock-0.10.1-linux-x86_64` |
+| **Debian / Ubuntu / Linux Mint** | `vpndock_1.0.0-1_amd64.deb` | `sudo apt install ./vpndock_1.0.0-1_amd64.deb` *(adds to app menu)* |
+| **Fedora / RHEL / openSUSE** | `vpndock-1.0.0-1.x86_64.rpm` | `sudo dnf install ./vpndock-1.0.0-1.x86_64.rpm` *(adds to app menu)* |
+| **Any Linux x86-64 (Portable)** | `VPN-Dock-1.0.0-linux-x86_64` | `chmod +x VPN-Dock-1.0.0-linux-x86_64 && ./VPN-Dock-1.0.0-linux-x86_64` |
 
 ---
 
@@ -51,7 +51,7 @@ Grab the package for your system from the [**Releases page**](https://github.com
    - **WireGuard** — 1-click `.conf` file selector powered by VPN Dock's built-in `sing-box` WireGuard engine (no external `wireproxy` needed).
    - **OpenVPN** — 1-click `.ovpn` file selector with lightweight isolated execution, automatic DNS hook stubs, rootless DCO bypass (`--disable-dco`), `--mssfix 1280` over upstream SOCKS5, and optional privately saved credentials (`chmod 600` in `openvpn-auth/`) or interactive terminal prompt.
    - **Special** — Specialized circumvention clients such as **Lantern** (with persistent per-profile `machine-id` and cache so account logins stay signed in across launches), plus **Add custom command…** to save custom CLI or terminal VPN commands.
-   - **Proxy Apps** — Local `SOCKS5` / `HTTP` proxy apps such as **v2rayN**, **Carburetor (Tor Flatpak)**, **Throne**, **Hiddify**, and **NekoBox** (add portable binaries via **Browse proxy app…**).
+   - **Proxy Apps** — Local `SOCKS5` / `HTTP` proxy apps such as **v2rayN**, **Carburetor (Tor Flatpak)**, **Throne**, **Hiddify**, and **NekoBox** (add portable binaries via **Browse proxy app…**; portable folders automatically run with a safe copy-on-write overlay preserving host configs and auto-detect local SOCKS5/HTTP listeners).
 2. **Optional upstream proxy** — Leave **Upstream SOCKS5** empty for direct internet access, or enter an existing proxy such as `socks5://127.0.0.3:2080` to chain your VPN through it.
 3. **Start & connect** — Click a tile's or pill's play icon or click **Start**. For GUI clients, connect inside the opened window.
 4. **Use the local proxy** — Once status shows **Ready**, point your browser, app, or [Tundock](https://github.com/seyalco/TUN-dock) to `socks5://127.0.0.1:1089` or `http://127.0.0.1:1089`. Both protocols share the same port (`IPv4 TCP`).
@@ -60,9 +60,10 @@ Grab the package for your system from the [**Releases page**](https://github.com
 
 - **Proton VPN (`protonvpn-app` & `.ovpn`)**: Fully supported via native `.rpm` / `.deb` or Proton `.ovpn` profiles with `/usr/bin/openvpn`. When chaining behind a TCP-only **Upstream SOCKS5** proxy, use **WireGuard TCP / Stealth** or **OpenVPN (TCP)** (e.g. `.tcp.ovpn`). UDP profiles (*WireGuard (UDP)* / *OpenVPN (UDP)*) also traverse Upstream SOCKS5 automatically when the upstream proxy supports **SOCKS5 UDP ASSOCIATE**; otherwise leave Upstream SOCKS5 empty for direct mode.
 - **CLI & Terminal Clients (`wireproxy`, `openvpn`, `konsole`, `kitty`)**: Paste `cd /dir && ./wireproxy --config "/path/profile.conf"` (even across multiple lines) into **Special → Add custom command…**. VPN Dock extracts `cd` into Working folder, mounts referenced config files read-only inside the sandbox, detects dual-stack loopback listeners, provides benign no-op `/etc/openvpn/update-resolv-conf` / `update-systemd-resolved` hooks, recognizes both `tun` and kernel `ovpn` DCO interfaces, and supports **Run in terminal window** as well as `Terminal=true` `.desktop` entries (or `--auth-user-pass /path/to/auth.txt` for unattended OpenVPN sign-in).
+- **Portable Proxy Apps (`v2rayN`, `Throne`, `Hiddify`)**: Supports both Wayland and X11/XWayland GUI clients inside the private namespace (staging a scoped `.Xauthority` for the isolated `vpndock` hostname). Portable app folders use an in-memory `--tmp-overlay` so `xray` / `sing-box` / `ThroneCore` run cleanly without modifying host files or databases.
 - **Lantern & NordVPN**: Supported via native `.rpm` / `.deb` packages.
 - **Flatpak apps (such as Carburetor / Tor)**: Flatpak apps that expose a local `SOCKS5` or `HTTP CONNECT` proxy run cleanly inside VPN Dock's private network when **VPN interface** is `auto`. Flatpak apps cannot create `TUN`/`WireGuard` interfaces because Flatpak's sandbox strips `CAP_NET_ADMIN` — use a native package for TUN-based VPNs.
-- **Unsupported**: Snap packages, portal launchers (`flatpak-spawn`), browser extensions, and X11-only GUI apps.
+- **Unsupported**: Snap packages, portal launchers (`flatpak-spawn`), container wrappers (`distrobox`), and browser extensions.
 
 <details>
 <summary><strong>Screenshot: Built-in Help & Compatibility guide</strong></summary>
@@ -122,7 +123,7 @@ VPNDOCK_SING_BOX=/path/to/sing-box /usr/bin/python3 tests/integration.py
 
 # Build single-file portable + .deb + .rpm
 ./packaging/make-portable.sh --engine /path/to/sing-box --engine-license /path/to/LICENSE \
-  --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 /tmp/VPN-Dock-0.10.1-linux-x86_64
+  --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 /tmp/VPN-Dock-1.0.0-linux-x86_64
 /usr/bin/python3 packaging/make-packages.py --engine /path/to/sing-box --engine-license /path/to/LICENSE \
   --engine-source https://github.com/SagerNet/sing-box/tree/v1.14.4 --output-dir /tmp
 ```

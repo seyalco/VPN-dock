@@ -4,6 +4,7 @@ from collections import deque
 from pathlib import Path
 import shlex
 import signal
+import stat
 from tempfile import TemporaryDirectory
 import threading
 
@@ -58,7 +59,7 @@ from .settings import (
     save_settings,
     upsert_saved_client,
 )
-from .validation import SandboxedPackageError, flatpak_target, validate_native
+from .validation import SandboxedPackageError, flatpak_target, unwrap_env_prefix, validate_native
 from .wireguard import (
     extract_wireguard_config_path,
     parse_wireguard_config,
@@ -100,20 +101,20 @@ HELP_SECTIONS = (
             ("4. Special VPNs & custom commands",
              "Quick shortcuts for specialized circumvention VPN apps such as Lantern, Outline, Cloudflare WARP, and Psiphon — plus Add custom command… to save any custom CLI/terminal VPN launcher directly here."),
             ("5. Proxy Apps",
-             "Shortcuts for proxy-based clients that expose a local SOCKS5 or HTTP listener — such as v2rayN, Carburetor (Tor), Throne, Hiddify, NekoBox, and Clash Verge. Runs with VPN interface set to auto."),
+             "Shortcuts for proxy-based clients that expose a local SOCKS5 or HTTP listener — such as v2rayN, Carburetor (Tor), Throne, Hiddify, NekoBox, and Clash Verge. Portable proxy apps (like v2rayN and Throne) run with a copy-on-write overlay preserving host files and auto-detect local SOCKS5/HTTP listeners when TUN mode is off (VPN interface = auto)."),
         ),
     ),
     (
         "Supported clients & protocols",
         (
             ("Compatible native clients",
-             "Native Linux .rpm / .deb or standalone Wayland and CLI clients that create a TUN/WireGuard interface, use NetworkManager, or open a local proxy — including Proton VPN, Lantern, NordVPN, OpenVPN, wireproxy, sing-box, and WireGuard."),
+             "Native Linux .rpm / .deb or standalone Wayland, X11/XWayland (such as v2rayN and Throne), and CLI clients that create a TUN/WireGuard interface, use NetworkManager, or open a local proxy — including Proton VPN, Lantern, NordVPN, OpenVPN, wireproxy, sing-box, and WireGuard."),
             ("Proton VPN & WireGuard over an upstream SOCKS5 proxy",
              "In Proton VPN Settings → Connection, enable \"Use Proton VPN protocols\" (Smart, WireGuard TCP, or Stealth) or choose OpenVPN (TCP). WireGuard (.conf or wireproxy) and OpenVPN (UDP) automatically use Upstream SOCKS5 when it supports UDP ASSOCIATE; OpenVPN (TCP) (such as Proton .tcp.ovpn) and WireGuard TCP work even over TCP-only SOCKS5 proxies."),
             ("Flatpak local-proxy apps",
              "Standard Flatpak apps that expose a local SOCKS5 or HTTP proxy (such as Carburetor / Tor) appear under Proxy Apps and run cleanly when VPN interface is set to auto. Flatpak apps cannot create TUN/WireGuard interfaces because Flatpak's sandbox removes those privileges."),
             ("Unsupported packages",
-             "Snap packages, portal wrappers (flatpak-spawn), container wrappers (distrobox), browser extensions, and X11-only GUI apps are blocked because they cannot safely run inside VPN Dock's isolated namespace."),
+             "Snap packages, portal wrappers (flatpak-spawn), container wrappers (distrobox), and browser extensions are blocked because they cannot safely run inside VPN Dock's isolated namespace."),
         ),
     ),
     (
@@ -254,6 +255,33 @@ class Activity:
 
     def show_latest(self):
         self.view.scroll_to_mark(self._end, 0.0, True, 0.0, 1.0)
+
+
+def _sibling_app_icon(command: str) -> str:
+    """Return a sibling .svg/.png icon matching the executable stem for portable apps, else ''."""
+    tokens = unwrap_env_prefix(command_head_tokens(command))
+    if not tokens:
+        return ""
+    try:
+        exe = Path(tokens[0]).expanduser()
+        if not exe.is_file():
+            return ""
+        stem = exe.stem.casefold()
+        candidates = []
+        for entry in exe.parent.iterdir():
+            if entry.is_symlink():
+                continue
+            if entry.suffix.casefold() not in {".png", ".svg"} or entry.stem.casefold() != stem:
+                continue
+            info = entry.lstat()
+            if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 512 * 1024:
+                candidates.append(entry)
+    except OSError:
+        return ""
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda path: (0 if path.suffix.casefold() == ".svg" else 1, path.name))
+    return str(candidates[0])
 
 
 class Window(Adw.ApplicationWindow):
@@ -749,7 +777,10 @@ class Window(Adw.ApplicationWindow):
         except ValueError:
             flatpak = None
         key = flatpak[1] if flatpak is not None else Path(tokens[0]).name
-        return self._desktop_catalog().get(key, ("", ""))
+        name, icon = self._desktop_catalog().get(key, ("", ""))
+        if not icon and flatpak is None:
+            icon = _sibling_app_icon(command)
+        return name, icon
 
     def _build_shortcut_tile(self, item: AppShortcut, active_cmd: str):
         tile = Gtk.Box(spacing=4)

@@ -17,6 +17,7 @@ import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -67,6 +68,24 @@ _GTK_APPEARANCE_KEYS = frozenset({
     "gtk-application-prefer-dark-theme",
     "gtk-font-name",
 })
+_X11_DISPLAY = re.compile(r"^(?:unix)?:([0-9]+)(?:\.([0-9]+))?$")
+_XAUTH_FAMILY_LOCAL = 0x0100
+_XAUTH_FAMILY_WILD = 0xFFFF
+_MAX_XAUTH_BYTES = 64 * 1024
+_PORTABLE_OVERLAY_APPS = frozenset({
+    "v2rayn",
+    "throne",
+    "nekoray",
+    "nekobox",
+    "hiddify",
+    "hiddifynext",
+    "clash-verge",
+    "clash-verge-rev",
+    "flclash",
+    "mihomo-party",
+    "clash-nyanpasu",
+    "qv2ray",
+})
 
 
 class DesktopError(RuntimeError):
@@ -77,6 +96,9 @@ class DesktopError(RuntimeError):
 class DesktopDependencies:
     wayland: Path | None
     tools: dict[str, str]
+    x11_socket: Path | None = None
+    x11_display: str | None = None
+    x11_authority: Path | None = None
 
 
 def _private_directory(path):
@@ -359,8 +381,139 @@ def _system_tools():
     return tools
 
 
+def _x11_display_socket():
+    """Return (socket_path, normalized_display, authority_path) for an active X11/XWayland server."""
+    raw_display = os.environ.get("DISPLAY")
+    match = _X11_DISPLAY.fullmatch(raw_display) if raw_display else None
+    if not match:
+        return None, None, None
+    display_num, screen = match.groups()
+    normalized_display = f":{display_num}" + (f".{screen}" if screen is not None else "")
+    socket_path = Path("/tmp/.X11-unix") / f"X{display_num}"
+    try:
+        if socket_path.is_symlink() or not socket_path.is_socket():
+            return None, None, None
+        if socket_path.stat().st_uid not in (os.getuid(), 0):
+            return None, None, None
+    except (OSError, RuntimeError):
+        return None, None, None
+
+    raw_auth = os.environ.get("XAUTHORITY") or ""
+    auth_candidate = Path(raw_auth) if (raw_auth and Path(raw_auth).is_absolute()) else (Path.home() / ".Xauthority")
+    authority = None
+    try:
+        resolved = auth_candidate.resolve(strict=True)
+        info = resolved.stat()
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and 0 < info.st_size <= _MAX_XAUTH_BYTES and os.access(resolved, os.R_OK)):
+            authority = resolved
+    except (OSError, RuntimeError):
+        authority = None
+    return socket_path, normalized_display, authority
+
+
+def _read_xauth_bytes(data, offset):
+    if offset + 2 > len(data):
+        return None, len(data)
+    (length,) = struct.unpack_from(">H", data, offset)
+    offset += 2
+    end = offset + length
+    if end > len(data):
+        return None, len(data)
+    return data[offset:end], end
+
+
+def _stage_xauthority(source: Path, display_num: str, destination: Path) -> Path | None:
+    """Filter Xauthority records for display_num and rewrite FamilyLocal entries to hostname 'vpndock'."""
+    try:
+        with source.open("rb") as stream:
+            data = stream.read(_MAX_XAUTH_BYTES + 1)
+    except OSError:
+        return None
+    if not data or len(data) > _MAX_XAUTH_BYTES:
+        return None
+
+    target_num = display_num.encode("ascii")
+    offset = 0
+    seen = set()
+    records = []
+    while offset + 2 <= len(data):
+        (family,) = struct.unpack_from(">H", data, offset)
+        offset += 2
+        addr, offset = _read_xauth_bytes(data, offset)
+        num, offset = _read_xauth_bytes(data, offset)
+        name, offset = _read_xauth_bytes(data, offset)
+        auth_data, offset = _read_xauth_bytes(data, offset)
+        if None in (addr, num, name, auth_data):
+            break
+        if num not in (target_num, b""):
+            continue
+        if family == _XAUTH_FAMILY_WILD:
+            record = (_XAUTH_FAMILY_WILD, addr, num, name, auth_data)
+        elif family == _XAUTH_FAMILY_LOCAL:
+            record = (_XAUTH_FAMILY_LOCAL, b"vpndock", num, name, auth_data)
+        else:
+            continue
+        if record not in seen:
+            seen.add(record)
+            records.append(record)
+
+    if not records:
+        return None
+
+    payload = bytearray()
+    for family, addr, num, name, auth_data in records:
+        payload.extend(struct.pack(">HH", family, len(addr)))
+        payload.extend(addr)
+        payload.extend(struct.pack(">H", len(num)))
+        payload.extend(num)
+        payload.extend(struct.pack(">H", len(name)))
+        payload.extend(name)
+        payload.extend(struct.pack(">H", len(auth_data)))
+        payload.extend(auth_data)
+
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(payload)
+    return destination
+
+
+@functools.lru_cache(maxsize=2)
+def _bwrap_supports_tmp_overlay() -> bool:
+    """Return True if bubblewrap supports --overlay-src and --tmp-overlay."""
+    bwrap = shutil.which("bwrap", path=SYSTEM_PATH) or shutil.which("bwrap")
+    if not bwrap:
+        return False
+    try:
+        result = subprocess.run(
+            [bwrap, "--help"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    out = result.stdout + result.stderr
+    return "--tmp-overlay" in out and "--overlay-src" in out
+
+
+def _needs_portable_overlay(directory: Path, executable: str | None) -> bool:
+    """Return True when a self-contained proxy client folder needs copy-on-write writes inside its directory."""
+    if not executable or not directory.is_dir():
+        return False
+    try:
+        exe = Path(executable).resolve()
+    except OSError:
+        return False
+    if not exe.is_relative_to(directory):
+        return False
+    if {name.casefold() for name in _executable_names(executable)} & _PORTABLE_OVERLAY_APPS:
+        return True
+    if (directory / "guiConfigs").is_dir() and (directory / "binConfigs").is_dir():
+        return True
+    return (directory / "ThroneCore").is_file() or (directory / "config/throne.db").is_file()
+
+
 def desktop_dependencies(*, require_display=False):
-    """Resolve one Wayland socket for GUI clients without forwarding its runtime."""
+    """Resolve display sockets for GUI clients without forwarding their runtime."""
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     name = os.environ.get("WAYLAND_DISPLAY")
     socket = None
@@ -373,9 +526,10 @@ def desktop_dependencies(*, require_display=False):
                 socket = candidate
         except (OSError, RuntimeError):
             pass
-    if require_display and socket is None:
-        raise DesktopError("Private GUI mode needs a verified Wayland display socket.")
-    return DesktopDependencies(socket, _system_tools())
+    x11_socket, x11_display, x11_authority = _x11_display_socket()
+    if require_display and socket is None and x11_socket is None:
+        raise DesktopError("Private GUI mode needs a verified Wayland or X11 display socket.")
+    return DesktopDependencies(socket, _system_tools(), x11_socket, x11_display, x11_authority)
 
 
 def _write(path, contents):
@@ -635,13 +789,24 @@ def _extract_command_path_candidates(command_args, working_directory, home):
     return candidates
 
 
-def _selected_mounts(hidden, home, protected, working_directory, executable, command_args=()):
+def _selected_mounts(hidden, home, protected, working_directory, executable, command_args=(), *, allow_overlay=False):
     """Restore narrowly selected files without bringing back host runtime paths."""
     user_trees = (home, Path("/tmp"))
 
     def allowed(path):
         return (any(path != tree and path.is_relative_to(tree) for tree in user_trees)
                 and not any(path.is_relative_to(tree) for tree in (Path("/run"), Path("/var"), Path("/root"))))
+
+    def check_tmp_owner(path, label):
+        if path.is_relative_to(Path("/tmp")):
+            info = path.stat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise DesktopError(f"Choose a temporary {label} owned by your user and not writable by others.")
+
+    def mount_dir_args(directory):
+        if allow_overlay and _needs_portable_overlay(directory, executable) and _bwrap_supports_tmp_overlay():
+            return ("--overlay-src", str(directory), "--tmp-overlay", str(directory))
+        return ("--ro-bind", str(directory), str(directory))
 
     args = []
     selected = None
@@ -655,13 +820,25 @@ def _selected_mounts(hidden, home, protected, working_directory, executable, com
             elif cwd not in protected:
                 if not allowed(cwd) or any(path.is_relative_to(cwd) for path in protected):
                     raise DesktopError("Choose a program folder inside your home or a private temporary directory.")
-                if cwd.is_relative_to(Path("/tmp")):
-                    info = cwd.stat()
-                    if info.st_uid != os.getuid() or info.st_mode & 0o022:
-                        raise DesktopError("Choose a temporary program folder owned by your user and not writable by others.")
+                check_tmp_owner(cwd, "program folder")
                 selected = cwd
                 bound_dirs.append(selected)
-                args.extend(("--ro-bind", str(cwd), str(cwd)))
+                args.extend(mount_dir_args(cwd))
+    if selected is None and allow_overlay and executable:
+        try:
+            exe_parent = Path(executable).absolute().parent.resolve()
+        except (OSError, RuntimeError):
+            exe_parent = None
+        if (exe_parent is not None and exe_parent != home
+                and any(exe_parent.is_relative_to(path) for path in hidden)
+                and allowed(exe_parent)
+                and exe_parent not in protected
+                and not any(path.is_relative_to(exe_parent) or exe_parent.is_relative_to(path) for path in protected)
+                and _needs_portable_overlay(exe_parent, executable)):
+            check_tmp_owner(exe_parent, "program folder")
+            selected = exe_parent
+            bound_dirs.append(selected)
+            args.extend(mount_dir_args(exe_parent))
     if executable:
         command = Path(executable).absolute()
         if any(command.is_relative_to(path) for path in hidden) and not (
@@ -789,7 +966,9 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
     hidden = [Path(path) for path in ("/run", "/tmp", "/var", "/home", "/root")]
     if not any(home.is_relative_to(path) for path in hidden) and home != Path("/"):
         hidden.append(home)
-    protected = (work, ROOT) + ((dep.wayland,) if dep.wayland else ())
+    protected = (work, ROOT) + tuple(
+        path for path in (dep.wayland, dep.x11_socket, dep.x11_authority) if path is not None
+    )
     if keyring:
         if any(path.is_relative_to(keyring.root) for path in protected):
             raise DesktopError("The private keyring directory must be separate from the app and its display.")
@@ -803,7 +982,9 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
         if any(path.is_relative_to(extra_path) or extra_path.is_relative_to(path) for path in protected):
             raise DesktopError("The protected directory must be separate from the app and its display.")
         protected += (extra_path,)
-    restore = _selected_mounts(hidden, home, protected, working_directory, executable, command_args)
+    restore = _selected_mounts(
+        hidden, home, protected, working_directory, executable, command_args, allow_overlay=not minimal,
+    )
 
     sb_source = None
     if sing_box is not None:
@@ -949,6 +1130,14 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
 
     if dep.wayland:
         args.extend(("--ro-bind", str(dep.wayland), f"{RUNTIME}/wayland"))
+    xauth_file = None
+    if dep.x11_socket and dep.x11_display:
+        args.extend(("--dir", "/tmp/.X11-unix", "--ro-bind", str(dep.x11_socket), f"/tmp/.X11-unix/{dep.x11_socket.name}"))
+        if dep.x11_authority:
+            display_num = dep.x11_display.lstrip(":").split(".", 1)[0]
+            xauth_file = _stage_xauthority(dep.x11_authority, display_num, data / "Xauthority")
+            if xauth_file is not None:
+                args.extend(("--ro-bind", str(xauth_file), f"{RUNTIME}/Xauthority"))
     if not minimal:
         if not Path("/etc/NetworkManager").is_dir():
             raise DesktopError("NetworkManager config directory is unavailable.")
@@ -996,8 +1185,24 @@ def desktop_mounts(work, resolver, uplink, *, working_directory=None, require_di
     if keyring:
         environment["VPNDOCK_KEYRING_UNLOCK"] = "1"
     if dep.wayland:
-        environment.update(XDG_SESSION_TYPE="wayland", WAYLAND_DISPLAY="wayland",
-                           GDK_BACKEND="wayland", GSK_RENDERER="cairo", QT_QPA_PLATFORM="wayland")
+        environment.update(
+            XDG_SESSION_TYPE="wayland",
+            WAYLAND_DISPLAY="wayland",
+            GDK_BACKEND="wayland",
+            GSK_RENDERER="cairo",
+            QT_QPA_PLATFORM="wayland;xcb" if dep.x11_socket else "wayland",
+        )
+    if dep.x11_socket and dep.x11_display:
+        environment["DISPLAY"] = dep.x11_display
+        if xauth_file is not None:
+            environment["XAUTHORITY"] = f"{RUNTIME}/Xauthority"
+        if not dep.wayland:
+            environment.update(
+                XDG_SESSION_TYPE="x11",
+                GDK_BACKEND="x11",
+                GSK_RENDERER="cairo",
+                QT_QPA_PLATFORM="xcb",
+            )
     for key, value in environment.items():
         args.extend(("--setenv", key, value))
     return args

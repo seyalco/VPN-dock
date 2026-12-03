@@ -4,7 +4,9 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import socket
 import stat
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -23,7 +25,10 @@ from vpngate.desktop import (
     _nordvpn_daemon,
     _seed_nordvpn_template,
     _stage_nm_vpn_plugins,
+    _stage_xauthority,
     _uplink_default_route,
+    _x11_display_socket,
+    desktop_dependencies,
     desktop_keyring,
     desktop_mounts,
     desktop_profile,
@@ -483,7 +488,7 @@ class DesktopSupportTest(unittest.TestCase):
                 core.Config(command="/bin/true", interface=iface, port=1089).argv()
 
     def test_version_and_help_sections_cover_clients_and_protocols(self):
-        self.assertEqual(__version__, "0.10.1")
+        self.assertEqual(__version__, "1.0.0")
         self.assertGreaterEqual(len(ui.HELP_SECTIONS), 5)
         rendered = "\n".join(
             f"{title}\n" + "\n".join(f"{lead}: {detail}" for lead, detail in items)
@@ -497,6 +502,8 @@ class DesktopSupportTest(unittest.TestCase):
             "NordVPN",
             "Carburetor",
             "v2rayN",
+            "Throne",
+            "X11/XWayland",
             "Flatpak",
             "~/.config/vpndock/",
             "wireproxy",
@@ -512,6 +519,146 @@ class DesktopSupportTest(unittest.TestCase):
             "Add custom command",
         ):
             self.assertIn(expected, rendered)
+
+    @staticmethod
+    def _pack_xauth(records):
+        blob = bytearray()
+        for fam, addr, num, name, data in records:
+            blob.extend(struct.pack(">HH", fam, len(addr)))
+            blob.extend(addr)
+            blob.extend(struct.pack(">H", len(num)))
+            blob.extend(num)
+            blob.extend(struct.pack(">H", len(name)))
+            blob.extend(name)
+            blob.extend(struct.pack(">H", len(data)))
+            blob.extend(data)
+        return bytes(blob)
+
+    @staticmethod
+    def _unpack_xauth(raw):
+        out = []
+        idx = 0
+        while idx < len(raw):
+            fam, alen = struct.unpack_from(">HH", raw, idx)
+            idx += 4
+            addr = raw[idx:idx + alen]
+            idx += alen
+            nlen = struct.unpack_from(">H", raw, idx)[0]
+            idx += 2
+            num = raw[idx:idx + nlen]
+            idx += nlen
+            mlen = struct.unpack_from(">H", raw, idx)[0]
+            idx += 2
+            name = raw[idx:idx + mlen]
+            idx += mlen
+            dlen = struct.unpack_from(">H", raw, idx)[0]
+            idx += 2
+            data = raw[idx:idx + dlen]
+            idx += dlen
+            out.append((fam, addr, num, name, data))
+        return out
+
+    def test_x11_display_resolution_xauthority_rewriting_and_desktop_mounts(self):
+        fake_tools = {name: "/usr/bin/true" for name in desktop.DESKTOP_TOOLS}
+        rt_dir = self.root / "rt"
+        rt_dir.mkdir(mode=0o700)
+        wayland_sock = rt_dir / "wayland-5"
+        with socket.socket(socket.AF_UNIX) as srv:
+            srv.bind(str(wayland_sock))
+
+        x11_dir = self.root / "x11-unix"
+        x11_dir.mkdir()
+        x11_sock = x11_dir / "X7"
+        with socket.socket(socket.AF_UNIX) as srv:
+            srv.bind(str(x11_sock))
+
+        cookie = b"\x11" * 16
+        wild_cookie = b"\x22" * 16
+        src_xauth = rt_dir / "xauth_src"
+        src_xauth.write_bytes(self._pack_xauth([
+            (desktop._XAUTH_FAMILY_LOCAL, b"fedora", b"7", b"MIT-MAGIC-COOKIE-1", cookie),
+            (desktop._XAUTH_FAMILY_LOCAL, b"fedora", b"7", b"MIT-MAGIC-COOKIE-1", cookie),
+            (desktop._XAUTH_FAMILY_LOCAL, b"fedora", b"9", b"MIT-MAGIC-COOKIE-1", b"\x33" * 16),
+            (0x0000, b"\x7f\x00\x00\x01", b"7", b"MIT-MAGIC-COOKIE-1", b"\x44" * 16),
+            (desktop._XAUTH_FAMILY_WILD, b"", b"7", b"MIT-MAGIC-COOKIE-1", wild_cookie),
+        ]))
+        src_xauth.chmod(0o600)
+
+        staged = _stage_xauthority(src_xauth, "7", self.root / "staged_xauth")
+        self.assertIsNotNone(staged)
+        self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o600)
+        parsed = self._unpack_xauth(staged.read_bytes())
+        self.assertEqual(parsed, [
+            (desktop._XAUTH_FAMILY_LOCAL, b"vpndock", b"7", b"MIT-MAGIC-COOKIE-1", cookie),
+            (desktop._XAUTH_FAMILY_WILD, b"", b"7", b"MIT-MAGIC-COOKIE-1", wild_cookie),
+        ])
+
+        bad_xauth = rt_dir / "xauth_bad"
+        bad_xauth.write_bytes(b"\x01\x00\x00\x10short")
+        self.assertIsNone(_stage_xauthority(bad_xauth, "7", self.root / "staged_bad"))
+        big_xauth = rt_dir / "xauth_big"
+        big_xauth.write_bytes(b"\x00" * (desktop._MAX_XAUTH_BYTES + 1))
+        self.assertIsNone(_stage_xauthority(big_xauth, "7", self.root / "staged_big"))
+
+        with patch("vpngate.desktop._system_tools", return_value=fake_tools), \
+             self._desktop_path_patch({("/tmp/.X11-unix",): x11_dir}):
+            # 1. Both Wayland and X11 active -> exposes Wayland + X11 with wayland;xcb for Qt.
+            with patch.dict(os.environ, {
+                "XDG_RUNTIME_DIR": str(rt_dir),
+                "WAYLAND_DISPLAY": "wayland-5",
+                "DISPLAY": "unix:7.0",
+                "XAUTHORITY": str(src_xauth),
+            }, clear=False):
+                dep_both = desktop_dependencies(require_display=True)
+                self.assertEqual(dep_both.wayland, wayland_sock.resolve())
+                self.assertEqual(dep_both.x11_socket, x11_sock)
+                self.assertEqual(dep_both.x11_display, ":7.0")
+                self.assertEqual(dep_both.x11_authority, src_xauth.resolve())
+
+                work1 = self.work / "both"
+                work1.mkdir()
+                args1 = desktop_mounts(work1, "1.1.1.1", "vpngate0", require_display=True)
+                ro_binds1 = _pair_args(args1, "--ro-bind")
+                envs1 = dict(_pair_args(args1, "--setenv"))
+                self.assertIn((str(wayland_sock.resolve()), f"{desktop.RUNTIME}/wayland"), ro_binds1)
+                self.assertIn((str(x11_sock), "/tmp/.X11-unix/X7"), ro_binds1)
+                self.assertIn((str(work1 / "desktop/Xauthority"), f"{desktop.RUNTIME}/Xauthority"), ro_binds1)
+                self.assertEqual(envs1["DISPLAY"], ":7.0")
+                self.assertEqual(envs1["XAUTHORITY"], f"{desktop.RUNTIME}/Xauthority")
+                self.assertEqual(envs1["QT_QPA_PLATFORM"], "wayland;xcb")
+
+            # 2. Pure X11 without Wayland -> X11 environment variables are set and require_display succeeds.
+            with patch.dict(os.environ, {
+                "XDG_RUNTIME_DIR": str(rt_dir),
+                "WAYLAND_DISPLAY": "",
+                "DISPLAY": ":7",
+                "XAUTHORITY": str(src_xauth),
+            }, clear=False):
+                dep_x11 = desktop_dependencies(require_display=True)
+                self.assertIsNone(dep_x11.wayland)
+                self.assertEqual(dep_x11.x11_socket, x11_sock)
+
+                work2 = self.work / "x11only"
+                work2.mkdir()
+                args2 = desktop_mounts(work2, "1.1.1.1", "vpngate0", require_display=True)
+                envs2 = dict(_pair_args(args2, "--setenv"))
+                self.assertNotIn("WAYLAND_DISPLAY", envs2)
+                self.assertEqual(envs2["XDG_SESSION_TYPE"], "x11")
+                self.assertEqual(envs2["GDK_BACKEND"], "x11")
+                self.assertEqual(envs2["QT_QPA_PLATFORM"], "xcb")
+                self.assertEqual(envs2["DISPLAY"], ":7")
+                self.assertEqual(envs2["XAUTHORITY"], f"{desktop.RUNTIME}/Xauthority")
+
+            # 3. Neither Wayland nor X11 -> require_display fails closed.
+            with patch.dict(os.environ, {
+                "XDG_RUNTIME_DIR": str(rt_dir),
+                "WAYLAND_DISPLAY": "",
+                "DISPLAY": "",
+                "XAUTHORITY": "",
+            }, clear=False):
+                self.assertEqual(_x11_display_socket(), (None, None, None))
+                with self.assertRaisesRegex(DesktopError, "Wayland or X11"):
+                    desktop_dependencies(require_display=True)
 
 
 if __name__ == "__main__":
